@@ -21,7 +21,7 @@ Same machine (Strix Halo, gfx1151, 128 GB), same GGUF, a 25,773-token prompt and
 
 Peak GPU memory (GTT) during the Gufo run was 63,725 MiB.
 
-Short prompts are slow, though: prefill stages every expert of every layer, whatever the prompt size, so a 204-token prompt took 44 s.
+Short prompts are slow, though: a prompt of a few hundred tokens already routes to most experts of every layer, and the ones that aren't in the GPU cache are read from the GGUF. So, prompts of 228 to 384 tokens took about 12 s each (24 s for the first prompt after loading).
 
 Output agrees with llama.cpp (`-np 1`, real sparse attention) through Gufo's HTTP API: on a 4,860-token prompt, all 16 greedy tokens match, with a max top-5 log-probability difference of 0.0205. On the 25,773-token prompt, the first 5 tokens match, then both engines hit a near-tie (two tokens 0.04 apart in log-probability) and pick different ones.
 
@@ -73,7 +73,7 @@ With `-c 32768` and the default 40 GiB expert cache, the run above used about 62
 
 ## How it works
 
-- Engine (`src/engine.cpp`): ggml (HIP) graphs per layer. Dense weights stay in GPU memory; routed experts (16.2 MiB each in `UD-IQ2_XXS`) stream from the memory-mapped GGUF through a per-layer cache in GPU memory. Prefill stages every expert of a layer and prefetches the next layer with 8 reader threads. Decode runs the cached experts on the GPU and the missed ones on the CPU at the same time, then adds the missed ones to the cache.
+- Engine (`src/engine.cpp`): ggml (HIP) graphs per layer. Dense weights stay in GPU memory; routed experts (16.2 MiB each in `UD-IQ2_XXS`) stream from the memory-mapped GGUF through a per-layer cache in GPU memory. Prefill steps of 100 tokens or more stage the routed experts of a layer while 8 reader threads prefetch the next layer's uncached experts; shorter steps read only the experts they miss. Decode runs the cached experts on the GPU and the missed ones on the CPU at the same time, then adds the missed ones to the cache.
 - Sparse attention: each query tile of 128 positions attends only to the blocks its indexer heads selected (top 16 blocks of 128 positions, plus the local block), gathered into one dense flash-attention call.
 - Gufo runner (`src/runner.cpp`): continuation through Gufo's component cache (the keys, values and indexer keys of every layer, plus the last logits), the tokenizer (`src/tokenizer.cpp`, byte-level BPE) and the chat template (`src/chat_template.cpp`, a port of the model's Jinja template). Reasoning uses `<mm:think>` and `</mm:think>`: `--think on` opens it, `--think off` closes it in the prompt.
 
