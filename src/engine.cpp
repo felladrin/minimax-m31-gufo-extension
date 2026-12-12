@@ -1205,7 +1205,11 @@ static void build_C(G& g, int l, int T, ggml_tensor* const exps[3], const std::v
 // ---------------------------------------------------------------------------------------------
 // One forward step over T tokens at positions p0..p0+T-1; returns last-token logits.
 
-static int g_sweep = 512;
+// Prefill steps of at least this many tokens prefetch every uncached expert of the next layer (8 readers)
+// instead of reading their misses on the forward thread. Measured 2026-12-12 (40 GiB cache, per step):
+// 64 tokens 5-11 s without the prefetch, 11-20 s with it; 100 tokens 14-16 s against 12 s; 228 tokens
+// 18-26 s against 12 s.
+static int g_sweep = 100;
 static bool g_dbg = getenv("MM31_DEBUG") != nullptr;
 #define DBG(...) do { if (g_dbg) { fprintf(stderr, __VA_ARGS__); fflush(stderr); } } while (0)
 static double g_t_graph = 0, g_t_experts = 0, g_tA = 0, g_tC = 0, g_t_cpu = 0;
