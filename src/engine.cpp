@@ -280,6 +280,7 @@ struct ExpertLayer {
   std::vector<int> slot_of; // expert -> slot or -1
   std::vector<int> expert_of; // slot -> expert or -1
   std::vector<double> score;  // per slot
+  std::vector<float> scale[3];  // per-expert weight scale per piece, empty when the type has none
 };
 
 static std::vector<ExpertLayer> g_ex;  // indexed by layer (dense layers unused)
@@ -365,7 +366,21 @@ static void init_experts(double cache_gib) {
     X.f[0] = &ft(p + "ffn_gate_exps.weight");
     X.f[1] = &ft(p + "ffn_up_exps.weight");
     X.f[2] = &ft(p + "ffn_down_exps.weight");
-    for (int i = 0; i < 3; ++i) X.eb[i] = X.f[i]->bytes / h.n_expert;
+    static const char* const kPiece[3] = {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"};
+    for (int i = 0; i < 3; ++i) {
+      X.eb[i] = X.f[i]->bytes / h.n_expert;
+      // NVFP4 pieces (unsloth's UD-IQ3_S has them in three down projections) carry one F32 scale per expert,
+      // which ggml requires as the matmul's weight scale.
+      auto s = g_tensors.find(p + kPiece[i] + ".scale");
+      if (s != g_tensors.end()) {
+        if (s->second.type != GGML_TYPE_F32 || s->second.bytes != (size_t)h.n_expert * sizeof(float))
+          die(p + kPiece[i] + ".scale: expected " + std::to_string(h.n_expert) + " F32 values");
+        X.scale[i].resize(h.n_expert);
+        pread_all(g_fds[s->second.file], (char*)X.scale[i].data(), s->second.bytes, s->second.offset);
+      } else if (ggml_needs_scale(X.f[i]->type)) {
+        die(p + kPiece[i] + ".weight is " + ggml_type_name(X.f[i]->type) + " but has no .scale tensor");
+      }
+    }
     per_expert_max = std::max(per_expert_max, expert_bytes(X));
     stage_max = std::max(stage_max, expert_bytes(X) * h.n_expert);
     sum_eb += expert_bytes(X);
@@ -1156,10 +1171,22 @@ static void build_C(G& g, int l, int T, ggml_tensor* const exps[3], const std::v
     std::vector<int32_t> part(slot_ids.begin() + (size_t)t0 * h.n_expert_used, slot_ids.begin() + (size_t)(t0 + tc) * h.n_expert_used);
     ggml_tensor* ids = g.in(GGML_TYPE_I32, {h.n_expert_used, tc}, part);
     ggml_tensor* cur3 = ggml_reshape_3d(c, cur, h.n_embd, 1, tc);
-    ggml_tensor* up = ggml_mul_mat_id(c, exps[1], cur3, ids);    // [3072, 4, tc]
-    ggml_tensor* gate = ggml_mul_mat_id(c, exps[0], cur3, ids);
+    // Weight scales follow the index space of `exps`: device slots map through expert_of, staging is by expert.
+    const ExpertLayer& X = g_ex[l];
+    auto mm = [&](int p, ggml_tensor* x) {
+      if (X.scale[p].empty()) return ggml_mul_mat_id(c, exps[p], x, ids);
+      const bool slots = exps[p] == X.slot[p];
+      std::vector<float> sc(exps[p]->ne[2]);
+      for (size_t i = 0; i < sc.size(); ++i) {
+        const int e = slots ? X.expert_of[i] : (int)i;
+        sc[i] = e >= 0 ? X.scale[p][e] : 0.0f;  // an empty slot is never routed with a nonzero weight
+      }
+      return ggml_mul_mat_id_ext(c, exps[p], x, ids, g.in(GGML_TYPE_F32, {(int64_t)sc.size()}, sc), nullptr);
+    };
+    ggml_tensor* up = mm(1, cur3);    // [3072, 4, tc]
+    ggml_tensor* gate = mm(0, cur3);
     ggml_tensor* act = ggml_swiglu_oai(c, gate, up, Config::kSwigluAlpha, Config::kSwigluLimit);
-    ggml_tensor* down = ggml_mul_mat_id(c, exps[2], act, ids);   // [6144, 4, tc]
+    ggml_tensor* down = mm(2, act);   // [6144, 4, tc]
     ggml_tensor* wt;
     if (w_host) {
       std::vector<float> wp(w_host->begin() + (size_t)t0 * h.n_expert_used, w_host->begin() + (size_t)(t0 + tc) * h.n_expert_used);
@@ -1364,9 +1391,13 @@ static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std:
             ggml_tensor* t = g_cpu_ex[l][p];
             return ggml_view_2d(cg.c, t, t->ne[0], t->ne[1], t->nb[1], (size_t)e * t->nb[2]);
           };
-          ggml_tensor* gt = ggml_mul_mat(cg.c, v(0), xh);
-          ggml_tensor* ut = ggml_mul_mat(cg.c, v(1), xh);
-          ggml_tensor* y = ggml_scale(cg.c, ggml_mul_mat(cg.c, v(2), ggml_swiglu_oai(cg.c, gt, ut, Config::kSwigluAlpha, Config::kSwigluLimit)), w);
+          auto mm = [&](int p, ggml_tensor* x) {
+            if (X.scale[p].empty()) return ggml_mul_mat(cg.c, v(p), x);
+            return ggml_mul_mat_ext(cg.c, v(p), x, cg.in(GGML_TYPE_F32, {1}, std::vector<float>{X.scale[p][e]}), nullptr);
+          };
+          ggml_tensor* gt = mm(0, xh);
+          ggml_tensor* ut = mm(1, xh);
+          ggml_tensor* y = ggml_scale(cg.c, mm(2, ggml_swiglu_oai(cg.c, gt, ut, Config::kSwigluAlpha, Config::kSwigluLimit)), w);
           acc = acc ? ggml_add(cg.c, acc, y) : y;
         }
         ggml_set_output(acc);
