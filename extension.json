@@ -36,7 +36,7 @@
       "providers": [
         "minimax-m31"
       ],
-      "help": "Device memory for cached routed experts, in GiB (default: sized from the memory budget)"
+      "help": "GPU memory for cached routed experts, in GiB (default: 40)"
     },
     {
       "name": "--prefill-ubatch",

@@ -1,85 +1,84 @@
 # minimax-m31-gufo-extension
 
-A [Gufo](https://gufo.blog) community extension that serves
-[MiniMax-M3.1-Flash](https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF)
-(arch `minimax-m3`, 60 layers, 128 experts, MiniMax Sparse Attention) on one
-AMD Strix Halo (gfx1151, 128 GB unified memory).
+A [Gufo](https://gufo.blog) extension that serves [MiniMax-M3.1-Flash](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash) (427B MoE, 4 of 128 experts active per layer, MiniMax Sparse Attention) on a single AMD Strix Halo with 128 GB of unified memory.
 
-Status: **0.1.0, experimental.** Text only. Tool calls use Gufo's JSON form,
-not MiniMax's native one; vision and the DSpark drafter are not supported yet
-(see [Limits](#limits)).
+It reads the [unsloth/MiniMax-M3.1-Flash-GGUF](https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF) `UD-IQ2_XXS` files (125.7 GiB) and streams the routed experts from the NVMe through a cache in GPU memory.
+
+Status: 0.1.0, experimental. Text and tool calls only (see [Limits](#limits)).
+
+## Numbers
+
+Same machine (Strix Halo, gfx1151, 128 GB), same GGUF, a 25,773-token prompt and 200 generated tokens:
+
+| Engine | Prefill (tok/s) | Decode (tok/s) |
+| --- | --- | --- |
+| Gufo 0.41.0 + this extension, first request | 175.02 | 5.13 |
+| Gufo 0.41.0 + this extension, second request (expert cache warm) | 177.03 | 6.06 |
+| llama.cpp HIP, `-cmoe -np 1 --moe-cache-mib 32000` | 120.64 | 4.29 |
+| llama.cpp Vulkan b13146, `-ncmoe 40 -np 1` | 56.23 | 4.88 |
+
+Peak GPU memory (GTT) during the Gufo run was 63,725 MiB.
+
+Output agrees with llama.cpp (`-np 1`, real sparse attention) through Gufo's HTTP API: on a 4,860-token prompt, all 16 greedy tokens match, with a max top-5 log-probability difference of 0.0205. On the 25,773-token prompt, the first 5 tokens match, then both engines hit a near-tie (two tokens 0.04 apart in log-probability) and pick different ones.
 
 ## Install
 
 ```sh
 gufo extension install /path/to/minimax-m31-gufo-extension --yes
-gufo serve llm -m MiniMax-M3.1-Flash-UD-IQ2_XXS-00001-of-00004.gguf -c 32768 -j 1
+gufo serve llm --model /path/to/MiniMax-M3.1-Flash-UD-IQ2_XXS-00001-of-00004.gguf -c 32768 -j 1
 ```
 
-The build vendors ggml, so the first install compiles for several minutes.
-`CMAKE_BUILD_PARALLEL_LEVEL` limits the build jobs.
+The build vendors ggml and compiles for several minutes (`CMAKE_BUILD_PARALLEL_LEVEL` limits the build jobs). It builds the CPU kernels for the CPU of the machine that runs the install, so install it on the machine that will serve it.
 
 Provider options (`serve`, `prompt`, `chat`, `bench`):
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--expert-cache-gib` | 40 | Device memory for cached routed experts |
+| `--expert-cache-gib` | 40 | GPU memory for cached routed experts |
 | `--prefill-ubatch` | 16384 | Prompt tokens per prefill pass |
 
-Without `-c` a session holds 32,768 positions (153,600 bytes each, 4.7 GiB).
+### Containers: allow io_uring
+
+If Gufo runs in a container (podman or Docker), its seccomp profile must allow `io_uring_setup` and `io_uring_register`. The default profiles block them. Gufo uses them to pin its prompt cache memory (see Gufo's `docs/internal/cache.md`), and without the pin the kernel keeps pausing the GPU queues (in my first test, a 200-token answer still hadn't finished after 29 minutes).
+
+Copy the default profile (`/usr/share/containers/seccomp.json` for podman), add this rule to its `syscalls` list, and pass it with `--security-opt seccomp=/path/to/profile.json`:
+
+```json
+{ "names": ["io_uring_setup", "io_uring_register"], "action": "SCMP_ACT_ALLOW", "args": [] }
+```
+
+The container also needs `--ulimit memlock=-1:-1`.
+
+### Memory
+
+With `-c 32768` and the default 40 GiB expert cache, the run above used about 62 GiB of GTT, and the rest of the RAM went to the page cache, which holds the GGUF. So, don't run other large models next to it. A session holds up to 32,768 positions by default (153,600 bytes each, 4.7 GiB).
 
 ## How it works
 
-- **Engine** (`src/engine.cpp`): ggml (HIP) graphs per layer part. Dense
-  weights stay resident; routed experts (16.2 MiB each in UD-IQ2_XXS) stream
-  from the memory-mapped GGUF through a per-layer device cache. Prefill
-  stages every expert of a layer, prefetched one layer ahead by 8 reader
-  threads. Decode runs cached experts on the GPU and missed ones on the CPU
-  at the same time, then admits the misses into the cache.
-- **Sparse attention**: every query tile of 128 positions attends only to the
-  union of the blocks its indexer heads selected (top 16 of 128-position
-  blocks), gathered into a dense flash-attention call.
-- **Gufo runner** (`src/runner.cpp`): continuation through Gufo's component
-  cache (one row component with every layer's keys, values and indexer keys,
-  plus the frontier logits), the tokenizer (`src/tokenizer.cpp`, byte-level
-  BPE with the GPT-4o split) and the chat template (`src/chat_template.cpp`,
-  a port of the GGUF's Jinja template). Reasoning uses `<mm:think>` and
-  `</mm:think>`: `--think on` opens it, `--think off` closes it in the prompt.
+- Engine (`src/engine.cpp`): ggml (HIP) graphs per layer. Dense weights stay in GPU memory; routed experts (16.2 MiB each in `UD-IQ2_XXS`) stream from the memory-mapped GGUF through a per-layer cache in GPU memory. Prefill stages every expert of a layer and prefetches the next layer with 8 reader threads. Decode runs the cached experts on the GPU and the missed ones on the CPU at the same time, then adds the missed ones to the cache.
+- Sparse attention: each query tile of 128 positions attends only to the blocks its indexer heads selected (top 16 blocks of 128 positions, plus the local block), gathered into one dense flash-attention call.
+- Gufo runner (`src/runner.cpp`): continuation through Gufo's component cache (the keys, values and indexer keys of every layer, plus the last logits), the tokenizer (`src/tokenizer.cpp`, byte-level BPE) and the chat template (`src/chat_template.cpp`, a port of the model's Jinja template). Reasoning uses `<mm:think>` and `</mm:think>`: `--think on` opens it, `--think off` closes it in the prompt.
 
-## Validation
+## Tests
 
-CPU-only checks (`tests/run_cpu_tests.sh`, no GPU) against independent
-references kept in `tests/data`:
+`tests/run_cpu_tests.sh` runs CPU-only checks (no GPU) inside the `gufo-runtime` container, against references in `tests/data`:
 
-- Configuration: the GGUF's 23 hyperparameters equal the original
-  `config.json` (MiniMaxAI/MiniMax-M3.1-Flash at `ce7f4df8`), and the probe
-  refuses other architectures, partial indexers and other routing.
-- Tokenizer: 24 corpus lines (scripts, emoji, code, whitespace runs) tokenize
-  exactly as llama.cpp's vocabulary code does (`llama-tokenize`), and so do
-  the 415, 4,860 and 25,773-token validation prompts.
-- Chat template: 10 conversations render to the same text and tokens as
-  llama.cpp's Jinja engine running the GGUF's own template.
+- Configuration: the 23 hyperparameters in the GGUF equal the original `config.json` (MiniMaxAI/MiniMax-M3.1-Flash at `ce7f4df8`), and the probe refuses other architectures, partial indexers and other routing.
+- Tokenizer: 24 corpus lines (scripts, emoji, code, whitespace runs) tokenize exactly like llama.cpp's `llama-tokenize`.
+- Chat template: 10 conversations render to the same text and tokens as llama.cpp's Jinja engine running the model's template.
 
-`tests/make_references.sh` regenerates the references from a CPU-only
-llama.cpp build. Engine numerics (greedy tokens and top-5 log-probabilities
-against llama.cpp with real sparse attention, `-np 1`) are checked through
-Gufo's HTTP API; see `docs/` once measured.
+`tests/make_references.sh` regenerates the references from a CPU-only llama.cpp build.
 
 ## Limits
 
-- Tool calls: MiniMax's native syntax closes each argument with its own key
-  tag (`]<]minimax[>[</city>`), which Gufo's tagged-argument grammar cannot
-  express yet. Calls therefore use Gufo's built-in JSON form
-  (`<tool_call>{"name": ..., "arguments": {...}}</tool_call>`), constrained by
-  Gufo's grammar and described in the system turn; the template's XML example
-  is left out. Expect lower tool-call quality than the native format.
+- Tested only on a Strix Halo (gfx1151, 128 GB) with Gufo 0.41.0.
+- Short prompts are slow: prefill stages every expert of every layer, whatever the prompt size, so a 204-token prompt took 44 s.
+- Tool calls use Gufo's JSON form (`<tool_call>{"name": ..., "arguments": {...}}</tool_call>`), not MiniMax's native syntax. MiniMax closes each argument with its own key tag (`]<]minimax[>[</city>`), and Gufo's tagged-argument grammar can't express that yet. So, expect lower tool-call quality than with the native format.
 - One engine per process; sessions run one at a time.
-- No vision (`mmproj`) and no speculative decoding.
+- No vision (`mmproj`) and no speculative decoding (DSpark drafter) yet.
 
 ## Licenses
 
-MIT (`LICENSE`). Vendored: ggml and llama.cpp's unicode tables, MIT
-(`third_party/*/LICENSE`). The model weights have their own license
-(MiniMax community license).
+MIT (`LICENSE`). Vendored code: ggml and llama.cpp's unicode tables, both MIT (`third_party/*/LICENSE`).
 
-Maintainer: Victor Nogueira (Felladrin).
+`tests/data/hf-config.json` and `tests/data/chat_template.jinja` are copies of MiniMax's files, and the template references in `tests/data` are rendered from that template. They are under the MiniMax Community License (`tests/data/LICENSE-MiniMax`), which allows non-commercial use only, and so are the model weights.
