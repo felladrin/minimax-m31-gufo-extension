@@ -1,0 +1,72 @@
+@case single_user
+@user
+What is the capital of France?
+@case system_user
+@system
+You are a terse assistant. Answer in one word.
+@user
+Capital of Brazil?
+@case developer_role
+@developer
+Always answer in Portuguese.
+@user
+How are you?
+@case empty_system
+@system
+@user
+Hi
+@case multi_turn
+@user
+Hello!
+@assistant
+Hi! How can I help you today?
+@user
+Tell me a joke about compilers.
+@case reasoning_field
+@user
+What is 17 * 23?
+@assistant
+391
+@reasoning
+17 * 23 = 17 * 20 + 17 * 3 = 340 + 51 = 391.
+@user
+And 391 / 17?
+@case reasoning_in_content
+@user
+Is 97 prime?
+@assistant
+<mm:think>
+Check divisors up to 9: 2, 3, 5, 7 do not divide 97.
+</mm:think>
+
+Yes, 97 is prime.
+@user
+And 91?
+@case mid_conversation_system
+@system
+Be brief.
+@user
+Name a color.
+@assistant
+Blue.
+@system
+From now on, answer in French.
+@user
+Name another color.
+@case multiline_unicode
+@user
+Résumé:
+  - naïve café crème
+  - 你好，世界！
+	tab-indented line
+@case code_block
+@system
+You review code.
+@user
+```c
+int main(void) {
+    printf("hi\n");
+    return 0;
+}
+```
+What does this print?

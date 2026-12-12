@@ -9,6 +9,7 @@
 // as exceptions and the key/value/indexer rows per session.
 
 #include "engine.hpp"
+#include "gguf_metadata.hpp"
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -74,13 +75,14 @@ struct FileTensor {
   int64_t ne[4] = {1, 1, 1, 1};
 };
 
+// Filled from the GGUF by ReadConfig (config.cpp).
 struct Hparams {
-  int n_layer = 60, n_embd = 6144, n_head = 64, n_head_kv = 4, head_dim = 128, n_rot = 64;
-  int n_ff = 12288, n_ff_exp = 3072, n_expert = 128, n_expert_used = 4, n_dense_lead = 3;
-  int n_vocab = 200064;
-  float rms_eps = 1e-6f, rope_base = 1e7f, w_scale = 2.0f;
-  int idx_heads = 4, idx_dim = 128, idx_topk = 16, idx_blk = 128, idx_local = 1;
-  int eos = 200020;
+  int n_layer = 0, n_embd = 0, n_head = 0, n_head_kv = 0, head_dim = 0, n_rot = 0;
+  int n_ff = 0, n_ff_exp = 0, n_expert = 0, n_expert_used = 0, n_dense_lead = 0;
+  int n_vocab = 0;
+  float rms_eps = 0, rope_base = 0, w_scale = 0;
+  int idx_heads = 0, idx_dim = 0, idx_topk = 0, idx_blk = 0, idx_local = 0;
+  int eos = 0;
 };
 
 static std::map<std::string, FileTensor> g_tensors;
@@ -89,6 +91,7 @@ static Hparams g_hp;
 
 static void open_model(const std::string& first) {
   std::vector<std::string> shards;
+  gguf_context* first_meta = nullptr;  // the first shard's metadata, read after every tensor
   std::smatch m;
   if (std::regex_match(first, m, std::regex(R"((.*)-00001-of-(\d{5})\.gguf)"))) {
     const int n = std::stoi(m[2]);
@@ -105,40 +108,6 @@ static void open_model(const std::string& first) {
     gguf_init_params p = {true, &meta};
     gguf_context* g = gguf_init_from_file(shards[si].c_str(), p);
     if (!g) die("cannot read " + shards[si]);
-    if (si == 0) {
-      auto u32 = [&](const char* k, int& dst) {
-        int64_t id = gguf_find_key(g, k);
-        if (id >= 0) dst = (int)gguf_get_val_u32(g, id);
-      };
-      auto f32 = [&](const char* k, float& dst) {
-        int64_t id = gguf_find_key(g, k);
-        if (id >= 0) dst = gguf_get_val_f32(g, id);
-      };
-      const char* arch = gguf_get_val_str(g, gguf_find_key(g, "general.architecture"));
-      if (std::string(arch) != "minimax-m3") die(std::string("not a minimax-m3 model: ") + arch);
-      u32("minimax-m3.block_count", g_hp.n_layer);
-      u32("minimax-m3.embedding_length", g_hp.n_embd);
-      u32("minimax-m3.attention.head_count", g_hp.n_head);
-      u32("minimax-m3.attention.head_count_kv", g_hp.n_head_kv);
-      u32("minimax-m3.attention.key_length", g_hp.head_dim);
-      u32("minimax-m3.rope.dimension_count", g_hp.n_rot);
-      u32("minimax-m3.feed_forward_length", g_hp.n_ff);
-      u32("minimax-m3.expert_feed_forward_length", g_hp.n_ff_exp);
-      u32("minimax-m3.expert_count", g_hp.n_expert);
-      u32("minimax-m3.expert_used_count", g_hp.n_expert_used);
-      u32("minimax-m3.leading_dense_block_count", g_hp.n_dense_lead);
-      u32("minimax-m3.attention.indexer.head_count", g_hp.idx_heads);
-      u32("minimax-m3.attention.indexer.key_length", g_hp.idx_dim);
-      u32("minimax-m3.attention.indexer.top_k", g_hp.idx_topk);
-      u32("minimax-m3.attention.indexer.block_size", g_hp.idx_blk);
-      u32("minimax-m3.attention.indexer.local_blocks", g_hp.idx_local);
-      u32("tokenizer.ggml.eos_token_id", g_hp.eos);
-      f32("minimax-m3.attention.layer_norm_rms_epsilon", g_hp.rms_eps);
-      f32("minimax-m3.rope.freq_base", g_hp.rope_base);
-      f32("minimax-m3.expert_weights_scale", g_hp.w_scale);
-      int64_t gf = gguf_find_key(g, "minimax-m3.expert_gating_func");
-      if (gf >= 0 && gguf_get_val_u32(g, gf) != 2) die("expected sigmoid expert gating");
-    }
     int fd = open(shards[si].c_str(), O_RDONLY);
     if (fd < 0) die("cannot open " + shards[si]);
     g_fds.push_back(fd);
@@ -154,16 +123,45 @@ static void open_model(const std::string& first) {
       for (int d = 0; d < 4; ++d) ft.ne[d] = t->ne[d];
       g_tensors[name] = ft;
     }
-    gguf_free(g);
+    if (si == 0)
+      first_meta = g;
+    else
+      gguf_free(g);
     ggml_free(meta);
   }
-  auto it = g_tensors.find("token_embd.weight");
-  if (it == g_tensors.end()) die("missing token_embd.weight");
-  g_hp.n_vocab = (int)it->second.ne[1];
-  // M3.1 has an indexer in every layer; the GGUFs without indexer.types still carry its tensors.
-  for (int l = 0; l < g_hp.n_layer; ++l)
-    if (!g_tensors.count("blk." + std::to_string(l) + ".indexer.q_proj.weight"))
-      die("layer " + std::to_string(l) + " has no indexer (only MiniMax-M3.1 layouts are supported)");
+  std::string error;
+  const auto cfg = ReadConfig(GgmlMetadata(first_meta, [](std::string_view name) {
+                                auto it = g_tensors.find(std::string(name));
+                                std::vector<std::uint64_t> dims;
+                                if (it != g_tensors.end())
+                                  for (int d = 0; d < 4; ++d) dims.push_back((uint64_t)it->second.ne[d]);
+                                return dims;
+                              }),
+                              &error);
+  gguf_free(first_meta);
+  if (!cfg) die(error);
+  Hparams& h = g_hp;
+  h.n_layer = cfg->n_layer;
+  h.n_embd = cfg->n_embd;
+  h.n_head = cfg->n_head;
+  h.n_head_kv = cfg->n_head_kv;
+  h.head_dim = cfg->head_dim;
+  h.n_rot = cfg->n_rot;
+  h.n_ff = cfg->n_ff;
+  h.n_ff_exp = cfg->n_ff_exp;
+  h.n_expert = cfg->n_expert;
+  h.n_expert_used = cfg->n_expert_used;
+  h.n_dense_lead = cfg->n_dense_lead;
+  h.n_vocab = cfg->n_vocab;
+  h.rms_eps = cfg->rms_eps;
+  h.rope_base = cfg->rope_base;
+  h.w_scale = cfg->w_scale;
+  h.idx_heads = cfg->idx_heads;
+  h.idx_dim = cfg->idx_dim;
+  h.idx_topk = cfg->idx_topk;
+  h.idx_blk = cfg->idx_blk;
+  h.idx_local = cfg->idx_local;
+  h.eos = cfg->eos;
 }
 
 static const FileTensor& ft(const std::string& name) {
@@ -976,7 +974,7 @@ static void post_attn(G& g, int l, const Step& s, ggml_tensor* x, ggml_tensor* o
   if (!L.moe) {
     ggml_tensor* up = ggml_mul_mat(c, L.ffn_up, cur);
     ggml_tensor* gate = ggml_mul_mat(c, L.ffn_gate, cur);
-    ggml_tensor* y = ggml_mul_mat(c, L.ffn_down, ggml_swiglu_oai(c, gate, up, 1.702f, 7.0f));
+    ggml_tensor* y = ggml_mul_mat(c, L.ffn_down, ggml_swiglu_oai(c, gate, up, Config::kSwigluAlpha, Config::kSwigluLimit));
     g.sum("ffn_out" + sl, y);
     g.sum("l_out" + sl, ggml_add(c, y, ffn_inp));
     g.expand(ggml_cpy(c, ggml_add(c, y, ffn_inp), cols(c, g_x, T)));
@@ -1152,7 +1150,7 @@ static void build_C(G& g, int l, int T, ggml_tensor* const exps[3], const std::v
     ggml_tensor* cur3 = ggml_reshape_3d(c, cur, h.n_embd, 1, tc);
     ggml_tensor* up = ggml_mul_mat_id(c, exps[1], cur3, ids);    // [3072, 4, tc]
     ggml_tensor* gate = ggml_mul_mat_id(c, exps[0], cur3, ids);
-    ggml_tensor* act = ggml_swiglu_oai(c, gate, up, 1.702f, 7.0f);
+    ggml_tensor* act = ggml_swiglu_oai(c, gate, up, Config::kSwigluAlpha, Config::kSwigluLimit);
     ggml_tensor* down = ggml_mul_mat_id(c, exps[2], act, ids);   // [6144, 4, tc]
     ggml_tensor* wt;
     if (w_host) {
@@ -1169,7 +1167,7 @@ static void build_C(G& g, int l, int T, ggml_tensor* const exps[3], const std::v
     }
     ggml_tensor* su = ggml_mul_mat(c, L.up_sh, cur);
     ggml_tensor* sg = ggml_mul_mat(c, L.gate_sh, cur);
-    ggml_tensor* sh = ggml_mul_mat(c, L.down_sh, ggml_swiglu_oai(c, sg, su, 1.702f, 7.0f));
+    ggml_tensor* sh = ggml_mul_mat(c, L.down_sh, ggml_swiglu_oai(c, sg, su, Config::kSwigluAlpha, Config::kSwigluLimit));
     ggml_tensor* y = ggml_add(c, ggml_add(c, moe, sh), colv(g_ffn_inp));
     if (t0 == 0) {
       const std::string sl = "-" + std::to_string(l);
@@ -1353,7 +1351,7 @@ static std::vector<float> forward(const std::vector<int32_t>& toks, int p0) {
           };
           ggml_tensor* gt = ggml_mul_mat(cg.c, v(0), xh);
           ggml_tensor* ut = ggml_mul_mat(cg.c, v(1), xh);
-          ggml_tensor* y = ggml_scale(cg.c, ggml_mul_mat(cg.c, v(2), ggml_swiglu_oai(cg.c, gt, ut, 1.702f, 7.0f)), w);
+          ggml_tensor* y = ggml_scale(cg.c, ggml_mul_mat(cg.c, v(2), ggml_swiglu_oai(cg.c, gt, ut, Config::kSwigluAlpha, Config::kSwigluLimit)), w);
           acc = acc ? ggml_add(cg.c, acc, y) : y;
         }
         ggml_set_output(acc);

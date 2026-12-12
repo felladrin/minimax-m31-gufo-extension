@@ -28,21 +28,12 @@ constexpr std::string_view kThinkingInstructions =
 constexpr std::string_view kToolsIntro =
     "\n\n# Tools\nYou may call one or more tools to assist with the user "
     "query.\nHere are the tools available in JSONSchema format:\n\n<tools>\n";
-constexpr std::string_view kToolsOutro =
-    "</tools>\n\nTo call tools, wrap all invocations in a single "
-    "]<]minimax[>[<tool_call>]<]minimax[>[</tool_call> block. Parameter "
-    "values containing nested objects or arrays are recursively expanded "
-    "into XML elements. Example:\n\n"
-    "]<]minimax[>[<tool_call>\n"
-    "]<]minimax[>[<invoke name=\"tool-name-1\">"
-    "]<]minimax[>[<param-1>value-1]<]minimax[>[</param-1>"
-    "]<]minimax[>[<param-2>]<]minimax[>[<item>"
-    "]<]minimax[>[<key-a>val-a]<]minimax[>[</key-a>"
-    "]<]minimax[>[<key-b>val-b]<]minimax[>[</key-b>"
-    "]<]minimax[>[</item>]<]minimax[>[</param-2>]<]minimax[>[</invoke>\n"
-    "]<]minimax[>[<invoke name=\"tool-name-2\">"
-    "]<]minimax[>[<param-1>value-1]<]minimax[>[</param-1>"
-    "]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>";
+// MiniMax's own call syntax (nested XML closed by per-key tags) has no Gufo
+// grammar yet, so tool calls use Gufo's built-in JSON form: the server
+// constrains `<tool_call>{"name":...,"arguments":{...}}</tool_call>` and adds
+// its instruction to the system message (framing_suffix). The tool list keeps
+// the template's wording; its XML call example is left out.
+constexpr std::string_view kToolsOutro = "</tools>";
 
 std::string_view EffortName(ReasoningEffort effort) {
   switch (effort) {
@@ -80,41 +71,11 @@ private:
   std::vector<PromptPiece> pieces_;
 };
 
-// The template's to_xml macro for one argument value: objects and arrays
-// become nested tags, null members are skipped, booleans use JSON spelling
-// and strings are written raw.
-void ToXml(Builder& out, const json::Value& value) {
-  if (value.is_object()) {
-    for (const auto& [key, member] : value.members()) {
-      if (member.is_null())
-        continue;
-      out.Frame(kNs);
-      out.Text("<" + key + ">");
-      ToXml(out, member);
-      out.Frame(kNs);
-      out.Text("</" + key + ">");
-    }
-  } else if (value.is_array()) {
-    for (const auto& item : value.items()) {
-      out.Frame(kNs);
-      out.Text("<item>");
-      ToXml(out, item);
-      out.Frame(kNs);
-      out.Text("</item>");
-    }
-  } else if (value.is_string()) {
-    out.Text(value.str());
-  } else if (!value.is_null()) {
-    out.Text(value.dump(json::Value::Numbers::kAsParsed));
-  }
-}
-
+// One call in Gufo's JSON tool form, compact as in the server's instruction.
 void RenderToolCalls(Builder& out, const ext::ChatMessage& message) {
-  out.Frame(kToolCallOpen);
-  out.Frame("\n");
+  bool first = true;
   for (const auto& call : message.tool_calls) {
-    out.Frame(kNs);
-    out.Text("<invoke name=\"" + call.name + "\">");
+    auto arguments = json::Value::object();
     for (const auto& argument : call.arguments) {
       json::Value value;
       if (argument.is_string) {
@@ -126,24 +87,29 @@ void RenderToolCalls(Builder& out, const ext::ChatMessage& message) {
           value = json::Value(argument.value);
         }
       }
-      if (value.is_null())
-        continue;
-      out.Frame(kNs);
-      out.Text("<" + argument.name + ">");
-      ToXml(out, value);
-      out.Frame(kNs);
-      out.Text("</" + argument.name + ">");
+      arguments[argument.name] = std::move(value);
     }
-    out.Frame(kNs);
-    out.Text("</invoke>");
-    out.Frame("\n");
+    auto body = json::Value::object();
+    body["name"] = json::Value(call.name);
+    body["arguments"] = std::move(arguments);
+    if (!first)
+      out.Frame("\n");
+    first = false;
+    out.Frame("<tool_call>");
+    out.Text(body.dump(json::Value::Numbers::kAsParsed));
+    out.Frame("</tool_call>");
   }
-  out.Frame(kToolCallClose);
 }
 
+// The template renders `tool.function | tojson`; Gufo's definition_json is the
+// whole tool entry ({"type": "function", "function": {...}}).
 std::string ToolDefinition(const ext::ChatTool& tool) {
-  if (!tool.definition_json.empty())
-    return json::parse(tool.definition_json).tojson();
+  if (!tool.definition_json.empty()) {
+    const auto definition = json::parse(tool.definition_json);
+    if (const auto* function = definition.find("function"))
+      return function->tojson();
+    return definition.tojson();
+  }
   auto function = json::Value::object();
   function["name"] = json::Value(tool.name);
   function["description"] = json::Value(tool.description);
@@ -213,6 +179,9 @@ std::vector<PromptPiece> RenderChat(const ext::ChatRequest& request,
     }
     out.Frame(kToolsOutro);
   }
+  // Server-written instructions (tool form, response format).
+  if (developer)
+    out.Text(developer->framing_suffix);
   out.Frame(kEos);
   out.Frame("\n");
 
@@ -276,6 +245,7 @@ std::vector<PromptPiece> RenderChat(const ext::ChatRequest& request,
           out.Text(message.content);
         else
           out.Frame("You are a helpful assistant.");
+        out.Text(message.framing_suffix);
         out.Frame(kEos);
         out.Frame("\n");
         break;
@@ -283,6 +253,7 @@ std::vector<PromptPiece> RenderChat(const ext::ChatRequest& request,
         out.Frame(kBos);
         out.Frame("user\n");
         out.Text(message.content);
+        out.Text(message.framing_suffix);
         out.Frame(kEos);
         out.Frame("\n");
         break;

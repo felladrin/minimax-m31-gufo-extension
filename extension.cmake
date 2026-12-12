@@ -6,6 +6,7 @@ gufo_extension_target(
   NAME gufo_minimax_m31
   SOURCES
     src/chat_template.cpp
+    src/config.cpp
     src/extension.cpp
     src/probe.cpp
     src/text_contract.cpp

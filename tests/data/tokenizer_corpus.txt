@@ -1,0 +1,26 @@
+## One case per line (\n \t \r \\ escapes). NFC text without special-token spellings: the extension and
+## llama.cpp must agree exactly. Reference: llama-tokenize --no-parse-special (tests/make_references.sh).
+Hello world
+Hello world, I am 12345 years old.
+ leading space and trailing space 
+I'm, you're, he's, we've, they'll, she'd, DON'T, I'M, JOHN'S
+HTTPServerError camelCaseVariable snake_case_name kebab-case-name SCREAMING_CASE
+3.14159265358979 1234567890 12,345,678 2026-12-12T03:57:00Z 0x1F 1e-6
+a  b   c    d\t\te\n\nf\n\n\ng
+line one\r\nline two\r\n
+!!!???... --- *** ### @@@ $$$ %%% ^^^ &&& ((( ))) [[[ ]]] {{{ }}}
+„quoted“ «guillemets» ‘single’ “double” — en–dash … ellipsis
+café naïve résumé São Paulo você coração Ærø Straße Œuvre
+Привет, мир! Γειά σου κόσμε! שלום עולם! مرحبا بالعالم!
+你好，世界！今天天气很好。こんにちは世界、カタカナ。안녕하세요 세계!
+नमस्ते दुनिया। สวัสดีชาวโลก ཀཁག
+👍🏽 👨‍👩‍👧‍👦 🇧🇷 ❤️ ✅ 🚀🚀🚀
+∀x ∈ ℝ: x² ≥ 0 ⇒ √(x²) = |x|, ∑ᵢ aᵢ, ∫₀^∞ e^{-x} dx = 1
+https://example.com/path?query=1&b=two#frag user@example.org
+{"name": "get_weather", "arguments": {"city": "Paris", "days": 3}}
+| col a | col b |\n|-------|-------|\n| 1     | 2     |
+def f(x):\n    if x > 0:\n        return x * 2\n    return -x\n
+#include <stdio.h>\nint main(void){printf("%d\\n", 42);}
+    \n\n    \t  \n
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+1234567890123456789012345678901234567890

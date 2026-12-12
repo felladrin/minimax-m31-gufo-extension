@@ -1,0 +1,197 @@
+### single_user
+]~!b[]~b]system
+Your model version is MiniMax-M3.1, developed by MiniMax. Knowledge cutoff: January 2026. Founded in early 2022, MiniMax is a global AI foundation model company committed to advancing the frontiers of AI towards AGI.
+
+<thinking_instructions>
+You have a thinking capability that allows you to reason step by step before responding. When thinking is enabled, wrap your reasoning in <mm:think></mm:think> tags before your response. When thinking is disabled, begin your response directly after the </mm:think> prefix. When thinking is adaptive, decide on your own whether to think for the current turn.
+Current thinking mode: adaptive. You are encouraged to think for complex decision-making, multi-step reasoning, or when analyzing function/tool results.
+</thinking_instructions>
+
+<model_id>8bb8149fe</model_id>[e~[
+]~b]developer
+You are a helpful assistant.[e~[
+]~b]user
+What is the capital of France?[e~[
+]~b]ai
+
+### END
+### system_user
+]~!b[]~b]system
+Your model version is MiniMax-M3.1, developed by MiniMax. Knowledge cutoff: January 2026. Founded in early 2022, MiniMax is a global AI foundation model company committed to advancing the frontiers of AI towards AGI.
+
+<thinking_instructions>
+You have a thinking capability that allows you to reason step by step before responding. When thinking is enabled, wrap your reasoning in <mm:think></mm:think> tags before your response. When thinking is disabled, begin your response directly after the </mm:think> prefix. When thinking is adaptive, decide on your own whether to think for the current turn.
+Current thinking mode: adaptive. You are encouraged to think for complex decision-making, multi-step reasoning, or when analyzing function/tool results.
+</thinking_instructions>
+
+<model_id>8bb8149fe</model_id>[e~[
+]~b]developer
+You are a terse assistant. Answer in one word.[e~[
+]~b]user
+Capital of Brazil?[e~[
+]~b]ai
+
+### END
+### developer_role
+]~!b[]~b]system
+Your model version is MiniMax-M3.1, developed by MiniMax. Knowledge cutoff: January 2026. Founded in early 2022, MiniMax is a global AI foundation model company committed to advancing the frontiers of AI towards AGI.
+
+<thinking_instructions>
+You have a thinking capability that allows you to reason step by step before responding. When thinking is enabled, wrap your reasoning in <mm:think></mm:think> tags before your response. When thinking is disabled, begin your response directly after the </mm:think> prefix. When thinking is adaptive, decide on your own whether to think for the current turn.
+Current thinking mode: adaptive. You are encouraged to think for complex decision-making, multi-step reasoning, or when analyzing function/tool results.
+</thinking_instructions>
+
+<model_id>8bb8149fe</model_id>[e~[
+]~b]developer
+Always answer in Portuguese.[e~[
+]~b]user
+How are you?[e~[
+]~b]ai
+
+### END
+### empty_system
+]~!b[]~b]system
+Your model version is MiniMax-M3.1, developed by MiniMax. Knowledge cutoff: January 2026. Founded in early 2022, MiniMax is a global AI foundation model company committed to advancing the frontiers of AI towards AGI.
+
+<thinking_instructions>
+You have a thinking capability that allows you to reason step by step before responding. When thinking is enabled, wrap your reasoning in <mm:think></mm:think> tags before your response. When thinking is disabled, begin your response directly after the </mm:think> prefix. When thinking is adaptive, decide on your own whether to think for the current turn.
+Current thinking mode: adaptive. You are encouraged to think for complex decision-making, multi-step reasoning, or when analyzing function/tool results.
+</thinking_instructions>
+
+<model_id>8bb8149fe</model_id>[e~[
+]~b]developer
+You are a helpful assistant.[e~[
+]~b]user
+Hi[e~[
+]~b]ai
+
+### END
+### multi_turn
+]~!b[]~b]system
+Your model version is MiniMax-M3.1, developed by MiniMax. Knowledge cutoff: January 2026. Founded in early 2022, MiniMax is a global AI foundation model company committed to advancing the frontiers of AI towards AGI.
+
+<thinking_instructions>
+You have a thinking capability that allows you to reason step by step before responding. When thinking is enabled, wrap your reasoning in <mm:think></mm:think> tags before your response. When thinking is disabled, begin your response directly after the </mm:think> prefix. When thinking is adaptive, decide on your own whether to think for the current turn.
+Current thinking mode: adaptive. You are encouraged to think for complex decision-making, multi-step reasoning, or when analyzing function/tool results.
+</thinking_instructions>
+
+<model_id>8bb8149fe</model_id>[e~[
+]~b]developer
+You are a helpful assistant.[e~[
+]~b]user
+Hello![e~[
+]~b]ai
+</mm:think>Hi! How can I help you today?[e~[
+]~b]user
+Tell me a joke about compilers.[e~[
+]~b]ai
+
+### END
+### reasoning_field
+]~!b[]~b]system
+Your model version is MiniMax-M3.1, developed by MiniMax. Knowledge cutoff: January 2026. Founded in early 2022, MiniMax is a global AI foundation model company committed to advancing the frontiers of AI towards AGI.
+
+<thinking_instructions>
+You have a thinking capability that allows you to reason step by step before responding. When thinking is enabled, wrap your reasoning in <mm:think></mm:think> tags before your response. When thinking is disabled, begin your response directly after the </mm:think> prefix. When thinking is adaptive, decide on your own whether to think for the current turn.
+Current thinking mode: adaptive. You are encouraged to think for complex decision-making, multi-step reasoning, or when analyzing function/tool results.
+</thinking_instructions>
+
+<model_id>8bb8149fe</model_id>[e~[
+]~b]developer
+You are a helpful assistant.[e~[
+]~b]user
+What is 17 * 23?[e~[
+]~b]ai
+<mm:think>17 * 23 = 17 * 20 + 17 * 3 = 340 + 51 = 391.</mm:think>391[e~[
+]~b]user
+And 391 / 17?[e~[
+]~b]ai
+
+### END
+### reasoning_in_content
+]~!b[]~b]system
+Your model version is MiniMax-M3.1, developed by MiniMax. Knowledge cutoff: January 2026. Founded in early 2022, MiniMax is a global AI foundation model company committed to advancing the frontiers of AI towards AGI.
+
+<thinking_instructions>
+You have a thinking capability that allows you to reason step by step before responding. When thinking is enabled, wrap your reasoning in <mm:think></mm:think> tags before your response. When thinking is disabled, begin your response directly after the </mm:think> prefix. When thinking is adaptive, decide on your own whether to think for the current turn.
+Current thinking mode: adaptive. You are encouraged to think for complex decision-making, multi-step reasoning, or when analyzing function/tool results.
+</thinking_instructions>
+
+<model_id>8bb8149fe</model_id>[e~[
+]~b]developer
+You are a helpful assistant.[e~[
+]~b]user
+Is 97 prime?[e~[
+]~b]ai
+<mm:think>Check divisors up to 9: 2, 3, 5, 7 do not divide 97.</mm:think>Yes, 97 is prime.[e~[
+]~b]user
+And 91?[e~[
+]~b]ai
+
+### END
+### mid_conversation_system
+]~!b[]~b]system
+Your model version is MiniMax-M3.1, developed by MiniMax. Knowledge cutoff: January 2026. Founded in early 2022, MiniMax is a global AI foundation model company committed to advancing the frontiers of AI towards AGI.
+
+<thinking_instructions>
+You have a thinking capability that allows you to reason step by step before responding. When thinking is enabled, wrap your reasoning in <mm:think></mm:think> tags before your response. When thinking is disabled, begin your response directly after the </mm:think> prefix. When thinking is adaptive, decide on your own whether to think for the current turn.
+Current thinking mode: adaptive. You are encouraged to think for complex decision-making, multi-step reasoning, or when analyzing function/tool results.
+</thinking_instructions>
+
+<model_id>8bb8149fe</model_id>[e~[
+]~b]developer
+Be brief.[e~[
+]~b]user
+Name a color.[e~[
+]~b]ai
+</mm:think>Blue.[e~[
+]~b]developer
+From now on, answer in French.[e~[
+]~b]user
+Name another color.[e~[
+]~b]ai
+
+### END
+### multiline_unicode
+]~!b[]~b]system
+Your model version is MiniMax-M3.1, developed by MiniMax. Knowledge cutoff: January 2026. Founded in early 2022, MiniMax is a global AI foundation model company committed to advancing the frontiers of AI towards AGI.
+
+<thinking_instructions>
+You have a thinking capability that allows you to reason step by step before responding. When thinking is enabled, wrap your reasoning in <mm:think></mm:think> tags before your response. When thinking is disabled, begin your response directly after the </mm:think> prefix. When thinking is adaptive, decide on your own whether to think for the current turn.
+Current thinking mode: adaptive. You are encouraged to think for complex decision-making, multi-step reasoning, or when analyzing function/tool results.
+</thinking_instructions>
+
+<model_id>8bb8149fe</model_id>[e~[
+]~b]developer
+You are a helpful assistant.[e~[
+]~b]user
+Résumé:
+  - naïve café crème
+  - 你好，世界！
+	tab-indented line[e~[
+]~b]ai
+
+### END
+### code_block
+]~!b[]~b]system
+Your model version is MiniMax-M3.1, developed by MiniMax. Knowledge cutoff: January 2026. Founded in early 2022, MiniMax is a global AI foundation model company committed to advancing the frontiers of AI towards AGI.
+
+<thinking_instructions>
+You have a thinking capability that allows you to reason step by step before responding. When thinking is enabled, wrap your reasoning in <mm:think></mm:think> tags before your response. When thinking is disabled, begin your response directly after the </mm:think> prefix. When thinking is adaptive, decide on your own whether to think for the current turn.
+Current thinking mode: adaptive. You are encouraged to think for complex decision-making, multi-step reasoning, or when analyzing function/tool results.
+</thinking_instructions>
+
+<model_id>8bb8149fe</model_id>[e~[
+]~b]developer
+You review code.[e~[
+]~b]user
+```c
+int main(void) {
+    printf("hi\n");
+    return 0;
+}
+```
+What does this print?[e~[
+]~b]ai
+
+### END

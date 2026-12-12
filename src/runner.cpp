@@ -493,6 +493,7 @@ public:
          std::size_t sessions, std::string fingerprint,
          std::optional<sampling::TextSamplingDefaults> sampling_defaults)
       : tokenizer_(std::move(tokenizer)),
+        namespace_token_(tokenizer_->Find(kNs)),
         context_(context),
         sessions_(sessions),
         sampling_defaults_(std::move(sampling_defaults)) {
@@ -586,7 +587,7 @@ public:
         tokenizer_->VocabSize(), [this](std::uint32_t id) {
           const auto token = static_cast<std::int32_t>(id);
           return sampling::ConstraintVocabulary::Piece{
-              tokenizer_->Piece(token), token == tokenizer_->Eos()};
+              OutputPiece(token), token == tokenizer_->Eos()};
         });
   }
   std::uint32_t VocabularySize() const override {
@@ -631,7 +632,7 @@ public:
   std::string Decode(std::span<const ext::TextRunnerToken> tokens) const override {
     std::string text;
     for (const auto token : tokens)
-      text += tokenizer_->Piece(Token(token));
+      text += OutputPiece(Token(token));
     return text;
   }
 
@@ -670,7 +671,7 @@ public:
                       static_cast<std::int32_t>(token) == tokenizer_->Eos();
     return {.stop = stop,
             .token = token,
-            .piece = stop ? std::string{} : tokenizer_->Piece(Token(token)),
+            .piece = stop ? std::string{} : OutputPiece(Token(token)),
             .logprobs = sampling::CollectLogprobs(slot.logits, token,
                                                   sampler.config().logprobs)};
   }
@@ -692,6 +693,12 @@ private:
       const std::vector<std::int32_t>& tokens) {
     return {tokens.begin(), tokens.end()};
   }
+  // Generated text without MiniMax's tool namespace token: Gufo parses calls
+  // in its JSON form (chat_template.cpp), so a native `]<]minimax[>[` before
+  // `<tool_call>` would otherwise leak into the content.
+  std::string OutputPiece(std::int32_t token) const {
+    return token == namespace_token_ ? std::string{} : tokenizer_->Piece(token);
+  }
   std::int32_t Token(ext::TextRunnerToken token) const {
     if (token >= tokenizer_->VocabSize())
       throw std::invalid_argument("MiniMax token id out of range");
@@ -712,6 +719,7 @@ private:
   }
 
   std::unique_ptr<Tokenizer> tokenizer_;
+  std::int32_t namespace_token_;
   std::uint32_t context_;
   std::size_t sessions_;
   std::optional<sampling::TextSamplingDefaults> sampling_defaults_;
