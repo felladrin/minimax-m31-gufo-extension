@@ -19,6 +19,8 @@ Same machine (Strix Halo, gfx1151, 128 GB), same GGUF, a 25,773-token prompt and
 
 Peak GPU memory (GTT) during the Gufo run was 63,725 MiB.
 
+Short prompts are slow, though: prefill stages every expert of every layer, whatever the prompt size, so a 204-token prompt took 44 s.
+
 Output agrees with llama.cpp (`-np 1`, real sparse attention) through Gufo's HTTP API: on a 4,860-token prompt, all 16 greedy tokens match, with a max top-5 log-probability difference of 0.0205. On the 25,773-token prompt, the first 5 tokens match, then both engines hit a near-tie (two tokens 0.04 apart in log-probability) and pick different ones.
 
 With images (one image and "Describe this image in one sentence."), 3 of 4 test images give the same 16 greedy tokens as llama.cpp with `--mmproj` (max log-probability difference 0.142). The 4th one matches until a near-tie at the 4th token (" flat" or " vector", 0.06 apart in Gufo). Every description was correct (a tabby cat, tomatoes on a wooden table, a desert landscape with red mesas, a red circle and a blue rectangle on a gradient), and each request took 15 to 33 s.
@@ -38,6 +40,8 @@ Provider options (`serve`, `prompt`, `chat`, `bench`):
 | --- | --- | --- |
 | `--expert-cache-gib` | 40 | GPU memory for cached routed experts |
 | `--prefill-ubatch` | 16384 | Prompt tokens per prefill pass |
+
+Tool calls use Gufo's JSON form (`<tool_call>{"name": ..., "arguments": {...}}</tool_call>`), not MiniMax's native syntax, because MiniMax closes each argument with its own key tag (`]<]minimax[>[</city>`) and Gufo's tagged-argument grammar can't express that yet. So, tool-call quality may be lower than with the native format.
 
 ### Containers: allow io_uring
 
