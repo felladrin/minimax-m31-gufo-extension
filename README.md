@@ -4,7 +4,7 @@ A [Gufo](https://gufo.blog) extension that serves [MiniMax-M3.1-Flash](https://h
 
 It reads the [unsloth/MiniMax-M3.1-Flash-GGUF](https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF) `UD-IQ2_XXS` files (125.7 GiB) and streams the routed experts from the NVMe through a cache in GPU memory.
 
-Status: 0.1.0, experimental. Text, images and tool calls (see [Limits](#limits)).
+Status: 0.1.0, experimental. Text, images and tool calls.
 
 ## Numbers
 
@@ -83,14 +83,6 @@ With `-c 32768` and the default 40 GiB expert cache, the run above used about 62
 `tests/make_references.sh` regenerates the references from a CPU-only llama.cpp build.
 
 `tests/run_vision_check.sh` compares the vision encoder (on the CPU) with llama.cpp's `mtmd` on four synthetic images. Linked against llama.cpp's own ggml, the rows are identical; on the vendored ggml (different BF16 kernels), the lowest row cosine similarity is 0.9988.
-
-## Limits
-
-- Tested only on a Strix Halo (gfx1151, 128 GB) with Gufo 0.41.0.
-- Short prompts are slow: prefill stages every expert of every layer, whatever the prompt size, so a 204-token prompt took 44 s.
-- Tool calls use Gufo's JSON form (`<tool_call>{"name": ..., "arguments": {...}}</tool_call>`), not MiniMax's native syntax. MiniMax closes each argument with its own key tag (`]<]minimax[>[</city>`), and Gufo's tagged-argument grammar can't express that yet. So, expect lower tool-call quality than with the native format.
-- One engine per process; sessions run one at a time.
-- Images take 8 to 576 extra prompt positions each, on top of the slow short-prompt prefill above. No video, and no speculative decoding (DSpark drafter) yet.
 
 ## Licenses
 
