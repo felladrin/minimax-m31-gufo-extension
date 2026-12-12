@@ -1,5 +1,6 @@
 // MiniMax-M3.1-Flash engine: ggml (HIP) for the math, an own expert cache with
-// slots in device memory for decode and a double-buffered, prefetched staging area for prefill,
+// slots in device memory for decode and a staging area for prefill, filled from two host areas
+// that prefetch the next layer's experts,
 // and MiniMax Sparse Attention (MSA) computed over the union of the selected blocks per
 // 128-query tile instead of over the whole cache.
 //
@@ -285,7 +286,6 @@ struct ExpertLayer {
 
 static std::vector<ExpertLayer> g_ex;  // indexed by layer (dense layers unused)
 static int g_slots = 0;
-static double g_clock = 0;
 
 struct Stats {
   uint64_t uses = 0, hits = 0, bytes_read = 0;
@@ -400,8 +400,8 @@ static void init_experts(double cache_gib) {
   }
   g_slot_buf = ggml_backend_alloc_ctx_tensors(sctx, g_be);
   if (!g_slot_buf) die("cannot allocate the expert cache");
-  // staging: two areas, each sized for the largest layer; every layer's tensors alias them
-  // one staging area: expert graphs run synchronously, so area 1 aliases area 0
+  // one staging area, sized for the largest layer, that every layer's tensors alias; expert graphs
+  // run synchronously, so stage[1] aliases stage[0] (only the host prefetch areas are double)
   g_stage_buf = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(g_be), stage_max + 4096);
   if (!g_stage_buf) die("cannot allocate the staging areas");
   char* base = (char*)ggml_backend_buffer_get_base(g_stage_buf);
@@ -441,7 +441,6 @@ static void route_to_slots(int l, const std::vector<int32_t>& ids, std::vector<i
   const int n = (int)ids.size();
   std::vector<char> need(g_hp.n_expert, 0);
   for (int i = 0; i < n; ++i) need[ids[i]] = 1;
-  g_clock += 1;
   std::vector<int> miss;
   for (int e = 0; e < g_hp.n_expert; ++e) {
     if (!need[e]) continue;
@@ -657,9 +656,7 @@ static constexpr int kRowChunk = 8192;
 // unified-memory machine this reads each missed expert once instead of copying it twice.
 static ggml_backend_t g_cpu;
 static ggml_gallocr_t g_cpu_alloc;
-static bool g_hybrid = true;
 static std::vector<char*> g_maps;
-static std::vector<size_t> g_map_sizes;
 static std::vector<std::array<ggml_tensor*, 3>> g_cpu_ex;  // per layer: gate, up, down in the maps
 
 static void init_cpu_experts() {
@@ -675,7 +672,6 @@ static void init_cpu_experts() {
     void* m = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
     if (m == MAP_FAILED) die("mmap failed");
     g_maps.push_back((char*)m);
-    g_map_sizes.push_back((size_t)st.st_size);
     bufs.push_back(ggml_backend_cpu_buffer_from_ptr(m, (size_t)st.st_size));
   }
   ggml_context* c = ggml_init({ggml_tensor_overhead() * 1024, nullptr, true});
@@ -787,9 +783,9 @@ struct Step {
   std::vector<int32_t> pos;
 };
 
-// A: attention inputs, cache writes, indexer block selection. Returns the selected blocks
-// [K, Hd, T] as an output tensor.
-static ggml_tensor* build_A(G& g, int l, const Step& s, ggml_tensor* x, ggml_tensor* pos, int& K,
+// A: attention inputs, cache writes, indexer block selection. The selected blocks ([K, Hd, T],
+// in token chunks) are output tensors appended to idx_parts.
+static void build_A(G& g, int l, const Step& s, ggml_tensor* x, ggml_tensor* pos, int& K,
                             std::vector<ggml_tensor*>& idx_parts) {
   const Hparams& h = g_hp;
   Layer& L = g_layers[l];
@@ -866,7 +862,6 @@ static ggml_tensor* build_A(G& g, int l, const Step& s, ggml_tensor* x, ggml_ten
     g.expand(idx);
     idx_parts.push_back(idx);
   }
-  return nullptr;
 }
 
 // B: sparse attention over the union of the selected blocks per (query tile, KV head), output
@@ -888,10 +883,8 @@ struct Union {
   std::vector<Chunk> chunks;
 };
 
-static double g_union_sum = 0;
-static int g_union_n = 0;
 static int g_tile = 128;
-static int64_t g_chunk_limit = 14000;  // channels x union slots per chunk (~0.9 GiB of gathered f32 keys)
+static int64_t g_chunk_limit = 14000;  // channels x union slots per chunk (gathered F16 keys and values)
 
 static Union make_union(const Step& s, const std::vector<int32_t>& idx, int K) {
   const Hparams& h = g_hp;
@@ -921,8 +914,6 @@ static Union make_union(const Step& s, const std::vector<int32_t>& idx, int K) {
       v.erase(std::remove(v.begin(), v.end(), own), v.end());
       v.insert(v.begin(), own);
       usize[tile] = std::max(usize[tile], (int)v.size());
-      g_union_sum += v.size();
-      ++g_union_n;
     }
   }
   for (int t0 = 0; t0 < nt;) {
@@ -963,14 +954,13 @@ static Union make_union(const Step& s, const std::vector<int32_t>& idx, int K) {
   return u;
 }
 
-// After attention: output projection, residual, then the dense FFN (leading layers) or the router.
-static void post_attn(G& g, int l, const Step& s, ggml_tensor* x, ggml_tensor* o, ggml_tensor** ids_out) {
+// After attention: output projection, residual, then the dense FFN (leading layers) or the router,
+// whose expert ids leave through g_ids_parts.
+static void post_attn(G& g, int l, const Step& s, ggml_tensor* x, ggml_tensor* o) {
   const Hparams& h = g_hp;
   Layer& L = g_layers[l];
   ggml_context* c = g.c;
   const int T = s.T, D = h.head_dim, Hd = h.n_head_kv;
-  (void)D;
-  (void)Hd;
   if (getenv("MM31_SUMS") && s.p0 == 0) {
     // reference: standard GQA flash attention over positions 0..T-1 with a causal mask
     ggml_tensor* qs = ggml_permute(c, cols(c, g_q, T), 0, 2, 1, 3);  // [D, T, 64]
@@ -1001,7 +991,6 @@ static void post_attn(G& g, int l, const Step& s, ggml_tensor* x, ggml_tensor* o
     g.sum("ffn_out" + sl, y);
     g.sum("l_out" + sl, ggml_add(c, y, ffn_inp));
     g.expand(ggml_cpy(c, ggml_add(c, y, ffn_inp), cols(c, g_x, T)));
-    *ids_out = nullptr;
     return;
   }
   g.expand(ggml_cpy(c, ffn_inp, cols(c, g_ffn_inp, T)));
@@ -1030,7 +1019,6 @@ static void post_attn(G& g, int l, const Step& s, ggml_tensor* x, ggml_tensor* o
     g.expand(ids);
     ids_parts.push_back(ids);
   }
-  *ids_out = nullptr;
   g_ids_parts = ids_parts;
 }
 
@@ -1076,7 +1064,7 @@ static ggml_tensor* decode_attn(G& g, int l, const Step& s, ggml_tensor* idx, in
 }
 
 static void build_B(G& g, int l, const Step& s, ggml_tensor* x, const std::vector<int32_t>& idx_host, int K,
-                    const Union& u, ggml_tensor** ids_out) {
+                    const Union& u) {
   const Hparams& h = g_hp;
   Layer& L = g_layers[l];
   ggml_context* c = g.c;
@@ -1151,7 +1139,7 @@ static void build_B(G& g, int l, const Step& s, ggml_tensor* x, const std::vecto
     o = o ? ggml_concat(c, o, oc, 1) : oc;
   }
   if (Tp != T) o = ggml_view_2d(c, o, D * h.n_head, T, o->nb[1], (size_t)u.lpad * o->nb[1]);
-  post_attn(g, l, s, x, o, ids_out);
+  post_attn(g, l, s, x, o);
 }
 
 // C: routed experts from `exps` (slots or staging) with remapped ids, shared expert, residual.
@@ -1220,7 +1208,7 @@ static void build_C(G& g, int l, int T, ggml_tensor* const exps[3], const std::v
 static int g_sweep = 512;
 static bool g_dbg = getenv("MM31_DEBUG") != nullptr;
 #define DBG(...) do { if (g_dbg) { fprintf(stderr, __VA_ARGS__); fflush(stderr); } } while (0)
-static double g_t_graph = 0, g_t_experts = 0, g_tA = 0, g_tB = 0, g_tC = 0, g_t_cpu = 0;
+static double g_t_graph = 0, g_t_experts = 0, g_tA = 0, g_tC = 0, g_t_cpu = 0;
 
 static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std::span<const InputRows> rows = {}) {
   const Hparams& h = g_hp;
@@ -1272,8 +1260,7 @@ static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std:
       build_A(g, l, s, xin, pos, K, parts);
       ggml_tensor* o = decode_attn(g, l, s, parts[0], K);
       g_ids_parts.clear();
-      ggml_tensor* ids = nullptr;
-      post_attn(g, l, s, xin, o, &ids);
+      post_attn(g, l, s, xin, o);
       run(g);
       if (!g_ids_parts.empty()) {
         ids_host.resize(h.n_expert_used);
@@ -1305,13 +1292,11 @@ static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std:
     DBG("layer %d union K=%d\n", l, K);
     g_tA += now_s() - ta;
     Union u = make_union(s, idx_host, K);
-    double tb = now_s();
     DBG("layer %d B tiles=%d chunks=%zu\n", l, u.n_tiles, u.chunks.size());
     {
       G g;
-      ggml_tensor* ids = nullptr;
       g_ids_parts.clear();
-      build_B(g, l, s, cols(g.c, g_x, T), idx_host, K, u, &ids);
+      build_B(g, l, s, cols(g.c, g_x, T), idx_host, K, u);
       run(g);
       if (!g_ids_parts.empty()) {
         ids_host.resize((size_t)h.n_expert_used * T);
@@ -1322,7 +1307,6 @@ static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std:
         }
       }
     }
-    g_tB += now_s() - tb;
     }
     g_t_graph += now_s() - t0;
     if (!g_layers[l].moe) continue;
@@ -1344,7 +1328,7 @@ static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std:
         host_area ^= 1;
         if (l + 1 < h.n_layer) prefetch_start(host_area, l + 1, uncached(l + 1));
       }
-    } else if (g_hybrid && T == 1) {
+    } else if (T == 1) {
       // cached experts on the GPU, missed ones on the CPU from the mapped files, concurrently
       ExpertLayer& X = g_ex[l];
       const int nu = h.n_expert_used;
@@ -1354,8 +1338,7 @@ static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std:
       std::vector<float> w_gpu = w_h;
       std::vector<std::pair<int, float>> miss;
       slot_ids.assign(nu, 0);
-      g_clock += 1;
-      for (int k = 0; k < nu; ++k) {
+          for (int k = 0; k < nu; ++k) {
         const int e = ids_host[k];
         ++g_st.uses;
         if (X.slot_of[e] >= 0) {

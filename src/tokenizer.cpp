@@ -66,12 +66,10 @@ std::unique_ptr<Tokenizer> Tokenizer::FromVocabulary(
   auto t = std::unique_ptr<Tokenizer>(new Tokenizer());
   t->tokens_.reserve(tokens.size());
   t->pieces_.reserve(tokens.size());
-  t->special_.resize(tokens.size());
   for (std::size_t i = 0; i < tokens.size(); ++i) {
     std::string spelling = std::move(tokens[i]);
     const auto type = types[i];
     const bool special = type == 3 || type == 4;
-    t->special_[i] = special || type == 5;
     std::string piece;
     if (special || type == 5) {
       piece = spelling;
@@ -234,11 +232,6 @@ const std::string& Tokenizer::Piece(std::int32_t token) const {
 std::int32_t Tokenizer::Find(std::string_view spelling) const {
   const auto it = token_to_id_.find(std::string(spelling));
   return it == token_to_id_.end() ? -1 : it->second;
-}
-
-bool Tokenizer::IsSpecial(std::int32_t token) const {
-  return token >= 0 && static_cast<std::size_t>(token) < special_.size() &&
-         special_[token];
 }
 
 }  // namespace gufo::models::minimax_m31

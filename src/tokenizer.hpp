@@ -49,7 +49,6 @@ public:
   [[nodiscard]] const std::string& Piece(std::int32_t token) const;
   [[nodiscard]] std::size_t VocabSize() const { return pieces_.size(); }
   [[nodiscard]] std::int32_t Find(std::string_view spelling) const;
-  [[nodiscard]] bool IsSpecial(std::int32_t token) const;
   [[nodiscard]] std::int32_t Eos() const { return eos_; }
 
 private:
@@ -57,7 +56,6 @@ private:
                   std::vector<std::int32_t>& out) const;
   std::vector<std::string> tokens_;  // byte-encoded spellings (GGUF)
   std::vector<std::string> pieces_;  // decoded bytes
-  std::vector<bool> special_;
   std::unordered_map<std::string, std::int32_t> token_to_id_;
   // Merge rank by the merge's GGUF spelling "left right" (byte-encoded text
   // never holds a space).

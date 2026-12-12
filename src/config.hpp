@@ -24,7 +24,9 @@ struct MetadataSource {
 
 // MiniMax-M3.1's text configuration as the engine needs it. Constants the GGUF
 // does not carry are fixed by the model (Hugging Face config.json of
-// MiniMaxAI/MiniMax-M3.1-Flash: swiglu_alpha, swiglu_limit, sparse_init_block).
+// MiniMaxAI/MiniMax-M3.1-Flash: swiglu_alpha, swiglu_limit). The engine also
+// assumes sparse_init_block 0 (no always-attended leading blocks), which
+// tests/make_config_expected.py asserts.
 struct Config {
   int n_layer = 0, n_embd = 0, n_head = 0, n_head_kv = 0, head_dim = 0,
       n_rot = 0;
