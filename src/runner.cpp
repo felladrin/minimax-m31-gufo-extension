@@ -1,0 +1,770 @@
+#include "runner.hpp"
+
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <gufo/ext/adapter.hpp>
+#include <gufo/ext/component_cache_resources.hpp>
+#include <gufo/ext/gguf_identity.hpp>
+#include <gufo/ext/host_budget.hpp>
+#include <gufo/ext/transfer_pool.hpp>
+#include <limits>
+#include <mutex>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "chat_template.hpp"
+#include "engine.hpp"
+#include "text_contract.hpp"
+#include "tokenizer.hpp"
+
+namespace gufo::models::minimax_m31 {
+namespace {
+
+using cache::Rows;
+using cache::TransferResult;
+
+void Check(hipError_t result) {
+  if (result != hipSuccess)
+    throw std::runtime_error(std::string("minimax-m31: ") +
+                             hipGetErrorString(result));
+}
+
+void Log(std::string_view message) {
+  std::fprintf(stderr, "minimax-m31: %.*s\n", static_cast<int>(message.size()),
+               message.data());
+}
+
+// One component holds every layer's key, value and indexer-key rows of a
+// position (153,600 bytes); a chunk of 256 positions is 37.5 MiB.
+constexpr Rows kChunkRows = 256;
+constexpr cache::ComponentId kRowsId{1};
+constexpr cache::ComponentId kLogitsId{2};
+// Pinned RAM-cache backing, as DeepSeek's adapter plans it: payloads take
+// whole 64 KiB pages with per-page metadata, and a tenth of the budget beyond
+// a fixed reserve is left to the cache's other memory.
+constexpr std::size_t kBackingPage = 65536, kBackingBlockMetadata = 1024,
+                      kBackingHeader = 4096, kBackingReserve = 4ULL << 20;
+// Prompt-cache transfer streams besides each session's own.
+constexpr std::size_t kBatchTransferStreams = 16;
+// The automatic RAM prompt cache: at most this much pinned host memory, so
+// the expert cache and the page cache keep the rest.
+constexpr std::size_t kRamCacheCapBytes = std::size_t{8} << 30;
+
+using Coverage = std::vector<std::pair<std::size_t, std::size_t>>;
+bool Covered(Coverage ranges, std::size_t end) {
+  std::ranges::sort(ranges);
+  std::size_t frontier = 0;
+  for (const auto& [first, last] : ranges) {
+    if (first > frontier)
+      return false;
+    frontier = std::max(frontier, last);
+  }
+  return frontier == end;
+}
+
+// Where one layer part's rows sit inside a 153,600-byte position row.
+struct RowPart {
+  int layer, part;
+  std::size_t offset, bytes;
+};
+std::vector<RowPart> RowLayout() {
+  const auto& info = engine::GetInfo();
+  std::vector<RowPart> parts;
+  std::size_t offset = 0;
+  for (int l = 0; l < info.layers; ++l)
+    for (int p = 0; p < 3; ++p) {
+      parts.push_back({l, p, offset, info.row_bytes[p]});
+      offset += info.row_bytes[p];
+    }
+  return parts;
+}
+
+class Adapter;
+
+class Slot final : public cache::Slot {
+public:
+  Slot(Adapter& adapter, cache::MutationGuard& guard)
+      : adapter(adapter), guard(guard), session(engine::CreateSession()) {}
+  ~Slot() override;
+  bool IsValid() const noexcept override { return !restoring && !failed; }
+
+  struct Job {
+    Slot* owner;
+    bool load;
+    std::optional<cache::Completion> completion;
+    std::optional<TransferResult> result;
+    mutable std::mutex mutex;
+    bool Settled() const noexcept {
+      const std::lock_guard lock(mutex);
+      return result.has_value();
+    }
+    bool Ready() const noexcept {
+      const std::lock_guard lock(mutex);
+      return result || completion->Ready();
+    }
+    TransferResult Wait() noexcept {
+      const std::lock_guard lock(mutex);
+      if (!result) {
+        result = completion->Wait();
+        completion.reset();
+        if (load && *result == TransferResult::kFailed)
+          owner->failed = true;
+        --owner->pending;
+      }
+      return *result;
+    }
+  };
+  class Signal final : public cache::CompletionSignal {
+  public:
+    explicit Signal(std::shared_ptr<Job> job) : job_(std::move(job)) {}
+    bool Ready() const noexcept override { return job_->Ready(); }
+    TransferResult Wait() noexcept override { return job_->Wait(); }
+
+  private:
+    std::shared_ptr<Job> job_;
+  };
+
+  // Runs before an evaluation writes positions [first, end).
+  void BeforeWrite(Rows first, Rows end) {
+    if (restoring || failed || pending)
+      throw std::logic_error("MiniMax slot is not ready for mutation");
+    if (first < end)
+      guard.BeforeOverwrite(kRowsId, first, end);
+  }
+  void BeforeRelease() noexcept;
+
+  Adapter& adapter;
+  cache::MutationGuard& guard;
+  engine::Session* session;
+  std::size_t position{0};
+  std::vector<float> logits;
+  bool restoring{false};
+  std::atomic<bool> failed{false};
+  std::atomic<std::size_t> pending{0};
+  std::mutex jobs_mutex;
+  std::vector<std::shared_ptr<Job>> jobs;
+  std::vector<cache::ComponentPosition> expected;
+  std::vector<Coverage> coverage;
+};
+
+class Adapter final : public cache::Adapter {
+public:
+  Adapter(std::uint32_t context, std::size_t vocab, cache::Identity identity)
+      : context_(context), vocab_(vocab), identity_(std::move(identity)) {
+    layout_ = RowLayout();
+    std::size_t row = 0;
+    for (const auto& part : layout_)
+      row += part.bytes;
+    descriptors_ = {
+        {.id = kRowsId,
+         .layout_version = 1,
+         .kind = cache::ComponentKind::kAppendRows,
+         .row_bytes = row,
+         .rows_per_chunk = kChunkRows},
+        {.id = kLogitsId,
+         .layout_version = 1,
+         .kind = cache::ComponentKind::kPrivateState,
+         .state_bytes = vocab * sizeof(float)},
+    };
+  }
+
+  std::vector<cache::BackingClass> BackingPlan(std::size_t ram) const override {
+    const auto budget =
+        ram > kBackingReserve ? (ram - kBackingReserve) / 10 * 9 : 0;
+    const auto blocks =
+        budget > kBackingHeader
+            ? (budget - kBackingHeader) / (kBackingPage + kBackingBlockMetadata)
+            : 0;
+    if (!blocks)
+      return {};
+    return {{kBackingPage, blocks,
+             kBackingHeader + blocks * kBackingBlockMetadata}};
+  }
+  cache::Capabilities GetCapabilities() const override {
+    return {.continuation = true, .persistent_encoding = true};
+  }
+  std::span<const cache::ComponentDescriptor> Components() const override {
+    return descriptors_;
+  }
+  cache::Identity CompatibilityIdentity() const override { return identity_; }
+  std::unique_ptr<cache::Slot> CreateSlot(cache::MutationGuard& guard) override {
+    return std::make_unique<Slot>(*this, guard);
+  }
+  std::vector<cache::ComponentPosition> Positions(
+      const cache::Slot& slot) const override {
+    const auto& state = As(slot);
+    if (!state.IsValid())
+      throw std::logic_error("cannot query an invalid MiniMax slot");
+    return PositionsAt(state.position);
+  }
+  std::vector<Rows> PlanPrefill(const cache::Slot& slot, Rows first,
+                                Rows end) const override {
+    const auto& state = As(slot);
+    if (!state.IsValid() || first > end || end > context_)
+      throw std::invalid_argument("invalid MiniMax prefill plan");
+    const Rows batch = static_cast<Rows>(engine::GetInfo().ubatch);
+    std::vector<Rows> result;
+    while (first < end) {
+      first += std::min(end - first, batch);
+      result.push_back(first);
+    }
+    return result;
+  }
+  void BeginRestore(cache::Slot& slot,
+                    std::span<const cache::ComponentPosition> positions) override {
+    auto& state = As(slot);
+    if (state.restoring || state.failed || state.pending)
+      throw std::logic_error(
+          "reset failed restores and settle transfers before BeginRestore");
+    if (positions.size() != descriptors_.size())
+      throw std::invalid_argument("incomplete MiniMax restore positions");
+    std::vector<cache::ComponentPosition> ordered;
+    for (const auto& d : descriptors_) {
+      if (std::ranges::count(positions, d.id, &cache::ComponentPosition::id) != 1)
+        throw std::invalid_argument("missing or duplicate MiniMax frontier");
+      ordered.push_back(
+          *std::ranges::find(positions, d.id, &cache::ComponentPosition::id));
+    }
+    const auto n = ordered.front().valid_rows;
+    if (!n || n >= context_ || ordered != PositionsAt(n))
+      throw std::invalid_argument("inconsistent MiniMax component frontiers");
+    // Guard every replaced range while the old rows are still readable.
+    state.guard.BeforeOverwrite(kRowsId, 0, context_);
+    state.expected = std::move(ordered);
+    state.coverage.assign(descriptors_.size(), {});
+    state.logits.assign(vocab_, 0.0f);
+    state.restoring = true;
+  }
+  cache::Completion CapturePrivate(const cache::Slot& slot, cache::ComponentId id,
+                                   std::span<std::byte> bytes,
+                                   cache::Stream& stream) override {
+    return CapturePrivatePiece(slot, id, 0, bytes, stream);
+  }
+  cache::Completion CapturePrivatePiece(const cache::Slot& slot,
+                                        cache::ComponentId id,
+                                        std::size_t offset,
+                                        std::span<std::byte> bytes,
+                                        cache::Stream& stream) override {
+    auto& state = As(const_cast<cache::Slot&>(slot));
+    if (!state.IsValid() || state.position == 0 ||
+        state.logits.size() != vocab_)
+      throw std::logic_error("cannot capture an empty or invalid MiniMax slot");
+    const auto total = vocab_ * sizeof(float);
+    if (id != kLogitsId || offset > total || bytes.size() > total - offset)
+      throw std::invalid_argument("invalid MiniMax private piece");
+    return Transfer(state, false, stream, [&](hip::TransferStream&) {
+      std::memcpy(bytes.data(),
+                  reinterpret_cast<const std::byte*>(state.logits.data()) + offset,
+                  bytes.size());
+    });
+  }
+  cache::Completion LoadPrivate(cache::Slot& slot, cache::ComponentId id,
+                                std::span<const std::byte> bytes,
+                                cache::Stream& stream) override {
+    return LoadPrivatePiece(slot, id, 0, bytes, stream);
+  }
+  cache::Completion LoadPrivatePiece(cache::Slot& slot, cache::ComponentId id,
+                                     std::size_t offset,
+                                     std::span<const std::byte> bytes,
+                                     cache::Stream& stream) override {
+    auto& state = As(slot);
+    if (!state.restoring || state.failed)
+      throw std::logic_error("MiniMax load requires an unfailed restore");
+    try {
+      const auto total = vocab_ * sizeof(float);
+      if (id != kLogitsId || offset > total || bytes.size() > total - offset)
+        throw std::invalid_argument("invalid MiniMax private piece");
+      {
+        const std::lock_guard lock(state.jobs_mutex);
+        state.coverage[1].emplace_back(offset, offset + bytes.size());
+      }
+      return Transfer(state, true, stream, [&](hip::TransferStream&) {
+        std::memcpy(reinterpret_cast<std::byte*>(state.logits.data()) + offset,
+                    bytes.data(), bytes.size());
+      });
+    } catch (...) {
+      state.failed = true;
+      throw;
+    }
+  }
+  cache::Completion CopyRowsOut(const cache::Slot& slot, cache::ComponentId id,
+                                Rows first, Rows end, std::span<std::byte> bytes,
+                                cache::Stream& stream) override {
+    auto& state = As(const_cast<cache::Slot&>(slot));
+    if (!state.IsValid())
+      throw std::logic_error("cannot read an invalid MiniMax slot");
+    const auto row = descriptors_[0].row_bytes;
+    if (id != kRowsId || first > end || end > state.position ||
+        bytes.size() != (end - first) * row)
+      throw std::invalid_argument("invalid MiniMax row capture");
+    return Transfer(state, false, stream, [&](hip::TransferStream& transfer) {
+      if (bytes.empty())
+        return;
+      for (const auto& part : layout_) {
+        const auto* source =
+            static_cast<const std::byte*>(
+                engine::Rows(state.session, part.layer, part.part)) +
+            first * part.bytes;
+        Check(hipMemcpy2DAsync(bytes.data() + part.offset, row, source,
+                               part.bytes, part.bytes, end - first,
+                               hipMemcpyDeviceToHost, transfer.Native()));
+      }
+    });
+  }
+  cache::Completion CopyRowsIn(cache::Slot& slot, cache::ComponentId id,
+                               Rows first, Rows end,
+                               std::span<const std::byte> bytes,
+                               cache::Stream& stream) override {
+    auto& state = As(slot);
+    if (!state.restoring || state.failed)
+      throw std::logic_error("MiniMax load requires an unfailed restore");
+    try {
+      const auto row = descriptors_[0].row_bytes;
+      if (id != kRowsId || first > end || end > state.expected[0].valid_rows ||
+          bytes.size() != (end - first) * row)
+        throw std::invalid_argument("invalid MiniMax row restore");
+      {
+        const std::lock_guard lock(state.jobs_mutex);
+        state.coverage[0].emplace_back(first * row, end * row);
+      }
+      return Transfer(state, true, stream, [&](hip::TransferStream& transfer) {
+        if (bytes.empty())
+          return;
+        for (const auto& part : layout_) {
+          auto* destination =
+              static_cast<std::byte*>(
+                  engine::Rows(state.session, part.layer, part.part)) +
+              first * part.bytes;
+          Check(hipMemcpy2DAsync(destination, part.bytes,
+                                 bytes.data() + part.offset, row, part.bytes,
+                                 end - first, hipMemcpyHostToDevice,
+                                 transfer.Native()));
+        }
+      });
+    } catch (...) {
+      state.failed = true;
+      throw;
+    }
+  }
+  bool Validate(cache::Slot& slot,
+                std::span<const cache::ComponentPosition> positions) override {
+    auto& state = As(slot);
+    if (!state.restoring)
+      throw std::logic_error("MiniMax validation requires an active restore");
+    const auto refuse = [&] {
+      state.failed = true;
+      return false;
+    };
+    if (state.failed || state.pending ||
+        positions.size() != state.expected.size())
+      return refuse();
+    for (std::size_t i = 0; i < state.expected.size(); ++i) {
+      if (std::ranges::count(positions, state.expected[i]) != 1)
+        return refuse();
+      const auto& d = descriptors_[i];
+      const auto total =
+          d.row_bytes ? state.expected[i].valid_rows * d.row_bytes : d.state_bytes;
+      if (!Covered(state.coverage[i], total))
+        return refuse();
+    }
+    state.position = state.expected.front().valid_rows;
+    state.restoring = false;
+    state.coverage.clear();
+    state.expected.clear();
+    return true;
+  }
+  bool Invalidate(cache::Slot& slot) noexcept override {
+    Slot* resetting = nullptr;
+    try {
+      auto& state = As(slot);
+      if (state.pending)
+        return false;
+      resetting = &state;
+      state.BeforeRelease();
+      state.position = 0;
+      state.logits.clear();
+      state.failed = false;
+      state.restoring = false;
+      state.expected.clear();
+      state.coverage.clear();
+      state.guard.AfterReset();
+      return true;
+    } catch (...) {
+      if (resetting)
+        resetting->failed = true;
+      return false;
+    }
+  }
+
+  Slot& As(cache::Slot& slot) const {
+    auto& state = dynamic_cast<Slot&>(slot);
+    if (&state.adapter != this)
+      throw std::invalid_argument("slot belongs to another MiniMax adapter");
+    return state;
+  }
+  const Slot& As(const cache::Slot& slot) const {
+    return As(const_cast<cache::Slot&>(slot));
+  }
+  std::uint32_t Context() const { return context_; }
+
+private:
+  std::vector<cache::ComponentPosition> PositionsAt(Rows tokens) const {
+    return {{kRowsId, tokens}, {kLogitsId, tokens}};
+  }
+  cache::Completion Transfer(
+      Slot& state, bool load, cache::Stream& stream,
+      const std::function<void(hip::TransferStream&)>& submit) {
+    auto& hip_stream = dynamic_cast<hip::TransferStream&>(stream);
+    auto job = std::make_shared<Slot::Job>();
+    job->owner = &state;
+    job->load = load;
+    auto signal = std::make_unique<Slot::Signal>(job);
+    {
+      const std::lock_guard lock(state.jobs_mutex);
+      std::erase_if(state.jobs,
+                    [](const auto& previous) { return previous->Settled(); });
+      state.jobs.push_back(job);
+    }
+    ++state.pending;
+    try {
+      submit(hip_stream);
+      job->completion.emplace(hip_stream.Complete());
+    } catch (...) {
+      (void)hip_stream.Synchronize();
+      job->result = TransferResult::kFailed;
+      --state.pending;
+      if (load)
+        state.failed = true;
+      throw;
+    }
+    return cache::Completion(std::move(signal));
+  }
+
+  std::uint32_t context_;
+  std::size_t vocab_;
+  cache::Identity identity_;
+  std::vector<RowPart> layout_;
+  std::vector<cache::ComponentDescriptor> descriptors_;
+};
+
+Slot::~Slot() {
+  for (const auto& job : jobs)
+    (void)job->Wait();
+  BeforeRelease();
+  engine::DestroySession(session);
+}
+
+void Slot::BeforeRelease() noexcept {
+  guard.BeforeRelease(kRowsId, 0, adapter.Context());
+}
+
+class State final : public ext::TextRunnerState {
+public:
+  State(Adapter& adapter, Slot& slot) : adapter_(&adapter), slot_(&slot) {}
+  void Invalidate() noexcept override { (void)adapter_->Invalidate(*slot_); }
+  Slot& slot() const { return *slot_; }
+
+private:
+  Adapter* adapter_;
+  Slot* slot_;
+};
+
+State& RequireState(ext::TextRunnerState& state) {
+  auto* minimax = dynamic_cast<State*>(&state);
+  if (!minimax)
+    throw std::invalid_argument("not a MiniMax runner state");
+  return *minimax;
+}
+const State& RequireState(const ext::TextRunnerState& state) {
+  return RequireState(const_cast<ext::TextRunnerState&>(state));
+}
+
+class Runner final : public ext::HipTextModelRunner {
+public:
+  Runner(std::unique_ptr<Tokenizer> tokenizer, std::uint32_t context,
+         std::size_t sessions, std::string fingerprint,
+         std::optional<sampling::TextSamplingDefaults> sampling_defaults)
+      : tokenizer_(std::move(tokenizer)),
+        context_(context),
+        sessions_(sessions),
+        sampling_defaults_(std::move(sampling_defaults)) {
+    std::ostringstream id;
+    id << "schema=gufo-text-continuation-v2\n"
+       << "model_kind=minimax-m31\n";
+    if (!fingerprint.empty())
+      id << "artifact_id=" << ext::kGgufIdentityScheme << ':' << fingerprint
+         << '\n';
+    else
+      id << "model_instance=" << static_cast<const void*>(this) << '\n';
+    id << "tokenizer=minimax-m2-bpe-nfc-v1\n"
+       << "chat_template=minimax-m31-v1\n"
+       << "state_abi=" << kStateAbi << '\n'
+       << "payload_layout=minimax-m31-kv-f16-indexer-f32-v1\n"
+       << "context_tokens=" << context_ << '\n'
+       << "prefill_ubatch=" << engine::GetInfo().ubatch << '\n';
+    const auto canonical = id.str();
+    identity_.assign(canonical.begin(), canonical.end());
+  }
+  ~Runner() override { engine::Shutdown(); }
+
+  std::unique_ptr<ext::ComponentCacheResources> CreateComponentCacheResources(
+      cache::ResourceLedger& ledger, std::size_t ram) const override {
+    (void)ram;
+    auto adapter = std::make_unique<Adapter>(
+        context_, static_cast<std::size_t>(engine::GetInfo().vocab), identity_);
+    return hip::CreateHipComponentCacheResources(
+        std::move(adapter), ledger,
+        {[] { return ext::HostSnapshotCeilingBytes(); },
+         [](std::string_view message) { Log(message); },
+         [](std::string_view message) { Log(message); },
+         kBatchTransferStreams + sessions_});
+  }
+  std::unique_ptr<ext::TextRunnerState> BindComponentState(
+      cache::Adapter& adapter, cache::Slot& slot) const override {
+    auto& minimax = dynamic_cast<Adapter&>(adapter);
+    return std::make_unique<State>(minimax, minimax.As(slot));
+  }
+  void ReconcileComponentState(ext::TextRunnerState& state,
+                               std::size_t position) const override {
+    if (RequireState(state).slot().position != position)
+      throw std::logic_error("MiniMax component state position differs");
+  }
+
+  ext::TextRunnerDescriptor Descriptor() const override {
+    const auto ubatch = static_cast<std::size_t>(engine::GetInfo().ubatch);
+    return {
+        .model_id = std::string(kModelId),
+        .state_abi = std::string(kStateAbi),
+        .max_context = context_,
+        .capabilities =
+            ext::TextRunnerCapabilities{
+                .incremental_prefill = true,
+                .final_token_advance_required = false,
+                .incremental_text_is_exact = true,
+                .prefix_reuse = true,
+            },
+        .sampling_defaults = sampling_defaults_,
+        // One prefill pass is one engine batch; passes run unsplit.
+        .scheduling = {.pass_tokens = ubatch,
+                       .max_layer_groups = 1u,
+                       .max_yield_decode_width = 1u},
+    };
+  }
+  ext::TextRunnerResourceClaim ResourceClaim() const override {
+    const auto& info = engine::GetInfo();
+    std::size_t free_bytes = 0, total_bytes = 0;
+    std::optional<std::size_t> capacity;
+    if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess)
+      capacity = free_bytes;
+    return {
+        .resident_weights_bytes = info.resident_bytes +
+                                  info.expert_cache_bytes + info.staging_bytes,
+        .state_capacity_bytes = capacity,
+        .per_request_state_bytes = info.session_bytes,
+        .temporary_scratch_bytes = std::nullopt,
+        .retained_snapshot_capacity_bytes =
+            std::min(ext::HostSnapshotBudgetBytes(), kRamCacheCapBytes),
+        .retained_snapshot_ceiling_bytes = ext::HostSnapshotCeilingBytes(),
+        .requires_device_runtime_lock = true,
+    };
+  }
+  std::vector<ext::TextExecutionPlan> SupportedPlans() const override {
+    return {{.kind = ext::TextExecutionPlanKind::kSerial, .physical_width = 1}};
+  }
+
+  std::shared_ptr<const sampling::ConstraintVocabulary>
+  BuildConstraintVocabulary() const override {
+    return std::make_shared<const sampling::ConstraintVocabulary>(
+        tokenizer_->VocabSize(), [this](std::uint32_t id) {
+          const auto token = static_cast<std::int32_t>(id);
+          return sampling::ConstraintVocabulary::Piece{
+              tokenizer_->Piece(token), token == tokenizer_->Eos()};
+        });
+  }
+  std::uint32_t VocabularySize() const override {
+    return static_cast<std::uint32_t>(tokenizer_->VocabSize());
+  }
+  ReasoningTags ReasoningBudgetTags() const override {
+    return {kThinkOpen, kThinkClose, {kThinkClose}};
+  }
+
+  std::vector<ext::TextRunnerToken> Tokenize(
+      std::string_view text) const override {
+    return Convert(tokenizer_->EncodeWithSpecial(text));
+  }
+  std::optional<std::vector<ext::TextRunnerToken>> RenderAndTokenize(
+      const ext::ChatRequest& request) const override {
+    const auto pieces = RenderChat(request);
+    std::vector<std::pair<std::string_view, bool>> views;
+    views.reserve(pieces.size());
+    for (const auto& piece : pieces)
+      views.emplace_back(piece.text, piece.framing);
+    auto tokens = Convert(tokenizer_->EncodePieces(views));
+    if (tokens.empty())
+      return std::nullopt;
+    return tokens;
+  }
+  std::optional<std::string> RenderPrompt(
+      const ext::ChatRequest& request) const override {
+    return JoinPieces(RenderChat(request));
+  }
+  ext::InitialOutputState InitialOutputState(
+      const ext::ChatRequest& request) const override {
+    switch (ResolveThinking(request.reasoning)) {
+      case ThinkingMode::kOn:
+        return ext::InitialOutputState::kThought;
+      case ThinkingMode::kOff:
+        return ext::InitialOutputState::kTextAfterThought;
+      case ThinkingMode::kAdaptive:
+        break;
+    }
+    return ext::InitialOutputState::kAuto;
+  }
+  std::string Decode(std::span<const ext::TextRunnerToken> tokens) const override {
+    std::string text;
+    for (const auto token : tokens)
+      text += tokenizer_->Piece(Token(token));
+    return text;
+  }
+
+  ext::TextPrefillStep Prefill(ext::TextRunnerState& state,
+                               std::span<const ext::TextRunnerToken> prompt,
+                               std::size_t offset,
+                               std::size_t max_input_tokens) const override {
+    auto& slot = RequireState(state).slot();
+    if (offset != slot.position)
+      throw std::logic_error("MiniMax prefill offset does not match its state");
+    if (offset >= prompt.size())
+      throw std::logic_error("MiniMax prefill has no remaining input");
+    const std::size_t consumed = std::min<std::size_t>(
+        {max_input_tokens, prompt.size() - offset,
+         static_cast<std::size_t>(engine::GetInfo().ubatch)});
+    if (offset + consumed > context_)
+      throw std::invalid_argument("MiniMax prompt exceeds the context");
+    std::vector<std::int32_t> tokens;
+    tokens.reserve(consumed);
+    for (std::size_t i = offset; i < offset + consumed; ++i)
+      tokens.push_back(Token(prompt[i]));
+    Evaluate(slot, tokens);
+    return {.consumed_tokens = consumed,
+            .decode_ready = slot.position == prompt.size()};
+  }
+  ext::TextDecodeSelection SelectNext(
+      ext::TextRunnerState& state,
+      sampling::SamplerState& sampler) const override {
+    auto& slot = RequireState(state).slot();
+    if (slot.position >= context_)
+      return {.stop = true, .piece = {}};
+    if (slot.logits.empty())
+      throw std::logic_error("MiniMax selection without logits");
+    const auto token = sampler.Sample(slot.logits);
+    const bool stop = state.stop_at_eos() &&
+                      static_cast<std::int32_t>(token) == tokenizer_->Eos();
+    return {.stop = stop,
+            .token = token,
+            .piece = stop ? std::string{} : tokenizer_->Piece(Token(token)),
+            .logprobs = sampling::CollectLogprobs(slot.logits, token,
+                                                  sampler.config().logprobs)};
+  }
+  void Advance(ext::TextRunnerState& state,
+               ext::TextRunnerToken token) const override {
+    auto& slot = RequireState(state).slot();
+    if (slot.position >= context_)
+      throw std::invalid_argument("MiniMax decode exceeds the context");
+    const std::int32_t t = Token(token);
+    Evaluate(slot, {&t, 1});
+  }
+  std::size_t CheckpointPosition(
+      const ext::TextRunnerState& state) const override {
+    return RequireState(state).slot().position;
+  }
+
+private:
+  static std::vector<ext::TextRunnerToken> Convert(
+      const std::vector<std::int32_t>& tokens) {
+    return {tokens.begin(), tokens.end()};
+  }
+  std::int32_t Token(ext::TextRunnerToken token) const {
+    if (token >= tokenizer_->VocabSize())
+      throw std::invalid_argument("MiniMax token id out of range");
+    return static_cast<std::int32_t>(token);
+  }
+  void Evaluate(Slot& slot, std::span<const std::int32_t> tokens) const {
+    const std::lock_guard lock(engine_mutex_);
+    const auto first = slot.position;
+    slot.BeforeWrite(first, first + tokens.size());
+    try {
+      slot.logits = engine::Forward(slot.session, tokens, static_cast<int>(first));
+    } catch (...) {
+      // Rows past the frontier may hold partial writes; the frontier stays.
+      slot.logits.clear();
+      throw;
+    }
+    slot.position = first + tokens.size();
+  }
+
+  std::unique_ptr<Tokenizer> tokenizer_;
+  std::uint32_t context_;
+  std::size_t sessions_;
+  std::optional<sampling::TextSamplingDefaults> sampling_defaults_;
+  cache::Identity identity_;
+  mutable std::mutex engine_mutex_;
+};
+
+}  // namespace
+
+std::shared_ptr<ext::TextModelRunner> CreateRunner(
+    const ext::TextRunnerOptions& options, std::string* error) {
+  const auto fail = [&](std::string message)
+      -> std::shared_ptr<ext::TextModelRunner> {
+    if (error)
+      *error = std::move(message);
+    return nullptr;
+  };
+  try {
+    if (options.speculative.backend != ext::TextSpeculativeBackend::kDisabled)
+      return fail("MiniMax-M3.1 has no speculative decoding yet");
+    if (!options.vision_model_path.empty())
+      return fail("MiniMax-M3.1 image input is not supported yet");
+    if (options.session_count == 0)
+      return fail("HTTP session count must be at least one");
+    std::shared_ptr<const core::GgufReader> reader = options.reader;
+    if (!reader) {
+      std::string open_error;
+      auto owner = core::GgufReader::OpenFile(options.model_path, &open_error);
+      if (!owner)
+        return fail("Failed to open GGUF: " + open_error);
+      reader = std::move(owner);
+    }
+    std::string tokenizer_error;
+    auto tokenizer = Tokenizer::FromGguf(*reader, &tokenizer_error);
+    if (!tokenizer)
+      return fail("MiniMax tokenizer: " + tokenizer_error);
+    engine::Options engine_options;
+    engine_options.model_path = options.model_path;
+    engine_options.context = options.max_context
+                                 ? static_cast<int>(options.max_context)
+                                 : kDefaultContext;
+    ApplyProviderOptions(options.provider_options, engine_options);
+    engine::Load(engine_options);
+    std::string fingerprint = options.disk_cache.model_artifact_fingerprint;
+    if (!options.disk_cache.directory.empty() && fingerprint.empty())
+      fingerprint = core::GgufIdentityHex(*reader);
+    return std::make_shared<Runner>(
+        std::move(tokenizer), static_cast<std::uint32_t>(engine_options.context),
+        options.session_count, std::move(fingerprint),
+        ProbeSamplingDefaults(*reader));
+  } catch (const std::exception& e) {
+    return fail(std::string("MiniMax-M3.1 load failed: ") + e.what());
+  }
+}
+
+}  // namespace gufo::models::minimax_m31

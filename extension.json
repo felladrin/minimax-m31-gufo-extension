@@ -65,6 +65,7 @@
   },
   "licenses": [
     "LICENSE",
-    "third_party/ggml/LICENSE"
+    "third_party/ggml/LICENSE",
+    "third_party/llama.cpp/LICENSE"
   ]
 }
