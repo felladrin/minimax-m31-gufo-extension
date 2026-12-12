@@ -481,7 +481,8 @@ public:
   void Invalidate() noexcept override { (void)adapter_->Invalidate(*slot_); }
   Slot& slot() const { return *slot_; }
 
-  // The current request's images; each is encoded on its first prefill step.
+  // The current request's images; each is encoded on its first prefill step
+  // and its rows are released once prefill has passed it.
   void SetImages(std::shared_ptr<const vision::Prompt> prompt) {
     if (prompt != images_) {
       images_ = std::move(prompt);
@@ -495,6 +496,7 @@ public:
       rows = encoder.Encode(*images_->images.at(index).pixels);
     return rows;
   }
+  void ReleaseEmbedding(std::size_t index) { embeddings_.erase(index); }
 
 private:
   Adapter* adapter_;
@@ -657,7 +659,7 @@ public:
         return std::nullopt;
       return ext::TextPreparedPrompt{std::move(*tokens), nullptr};
     }
-    auto expanded = ExpandImages(request, context_);
+    auto expanded = ExpandImages(request, context_, false);
     if (!expanded)
       return std::nullopt;
     auto prompt = std::make_shared<const vision::Prompt>(std::move(*expanded));
@@ -675,8 +677,10 @@ public:
       const ext::ChatRequest& request) const override {
     if (!HasImages(request))
       return ext::TextModelRunner::CountPromptTokens(request);
-    // Sized without a context limit, so oversized prompts can still be reported.
-    const auto expanded = ExpandImages(request, std::numeric_limits<std::size_t>::max());
+    // Sized without a context limit, so oversized prompts can still be
+    // reported; the image count is still bounded by the context, and no pixels
+    // are kept.
+    const auto expanded = ExpandImages(request, std::numeric_limits<std::size_t>::max(), true);
     if (!expanded)
       return std::nullopt;
     return expanded->tokens.size();
@@ -736,6 +740,7 @@ public:
     // The rows of the images this step covers; attention is causal, so a step
     // may end inside an image.
     std::vector<engine::InputRows> rows;
+    std::vector<std::size_t> finished;  // images whose last row this step evaluates
     auto& minimax = RequireState(state);
     if (const auto* images = minimax.images()) {
       const auto dim = static_cast<std::size_t>(vision_ ? vision_->Dim() : 0);
@@ -756,9 +761,13 @@ public:
         const std::size_t from = std::max(first, offset), to = std::min(end, offset + consumed);
         rows.push_back({static_cast<int>(from - offset), static_cast<int>(to - from),
                         embedding->data() + (from - first) * dim});
+        if (to == end)
+          finished.push_back(i);
       }
     }
     Evaluate(slot, tokens, rows);
+    for (const std::size_t i : finished)
+      minimax.ReleaseEmbedding(i);
     return {.consumed_tokens = consumed,
             .decode_ready = slot.position == prompt.size()};
   }
@@ -814,7 +823,7 @@ private:
   }
   // The rendered prompt with each image placeholder expanded into its rows.
   std::optional<vision::Prompt> ExpandImages(const ext::ChatRequest& request,
-                                             std::size_t max_context) const {
+                                             std::size_t max_context, bool size_only) const {
     if (!vision_)
       throw std::invalid_argument(
           "image input requires MiniMax-M3.1's vision projector (--mmproj mmproj-BF16.gguf)");
@@ -822,11 +831,11 @@ private:
     if (!rendered)
       return std::nullopt;
     const std::vector<std::int32_t> tokens(rendered->begin(), rendered->end());
-    std::vector<std::shared_ptr<const std::vector<std::uint8_t>>> images;
+    std::vector<vision::ImageInput> images;
     for (const auto& message : request.messages)
       for (const auto& image : message.images)
-        images.push_back(image.bytes);
-    return vision::Expand(tokens, images, vision_identity_, max_context);
+        images.push_back({image.bytes, image.detail == ext::ChatMessage::ImageDetail::kLow});
+    return vision::Expand(tokens, images, vision_identity_, max_context, context_, size_only);
   }
   void Evaluate(Slot& slot, std::span<const std::int32_t> tokens,
                 std::span<const engine::InputRows> rows = {}) const {

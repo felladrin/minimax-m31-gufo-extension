@@ -108,12 +108,21 @@ core::Image Vertical(const core::Image& image, std::uint32_t height) {
 
 }  // namespace
 
-Grid PlanGrid(std::uint32_t width, std::uint32_t height) {
+void CheckImageBudget(std::size_t text_tokens, std::size_t images, std::size_t max_context) {
+  if (images > max_context / kMinImageSpan || text_tokens > max_context - images * kMinImageSpan)
+    throw std::invalid_argument(std::to_string(images) + " images need at least " +
+                                std::to_string(kMinImageSpan) + " tokens each, and the context holds " +
+                                std::to_string(max_context) + " tokens with " + std::to_string(text_tokens) +
+                                " text tokens");
+}
+
+Grid PlanGrid(std::uint32_t width, std::uint32_t height, std::uint32_t max_tokens) {
   if (width == 0 || height == 0) throw std::invalid_argument("image has no pixels");
+  if (max_tokens < kMinTokens || max_tokens > kMaxTokens) throw std::invalid_argument("image token limit out of range");
   // mtmd-image.cpp calc_size_preserved_ratio, in its float arithmetic.
   constexpr int f = static_cast<int>(kFactor);
   constexpr int min_pixels = static_cast<int>(kMinTokens * kFactor * kFactor);
-  constexpr int max_pixels = static_cast<int>(kMaxTokens * kFactor * kFactor);
+  const int max_pixels = static_cast<int>(max_tokens * kFactor * kFactor);
   const auto round_by = [](float x) { return static_cast<int>(std::round(x / static_cast<float>(f))) * f; };
   const auto ceil_by = [](float x) { return static_cast<int>(std::ceil(x / static_cast<float>(f))) * f; };
   const auto floor_by = [](float x) { return static_cast<int>(std::floor(x / static_cast<float>(f))) * f; };
@@ -132,7 +141,7 @@ Grid PlanGrid(std::uint32_t width, std::uint32_t height) {
   const Grid grid{static_cast<std::uint32_t>(w_bar), static_cast<std::uint32_t>(h_bar)};
   // An extreme aspect ratio can leave the bounds (mtmd encodes it anyway; the
   // encoder's buffers are sized for kMaxTokens).
-  if (grid.Tokens() > kMaxTokens || grid.Tokens() == 0)
+  if (grid.Tokens() > max_tokens || grid.Tokens() == 0)
     throw std::invalid_argument("image aspect ratio is too extreme (" + std::to_string(width) + "x" +
                                 std::to_string(height) + ")");
   return grid;
@@ -165,14 +174,6 @@ std::span<const std::uint8_t> Prompt::IdentityForPrefix(std::size_t token_count)
     if (image.offset < token_count) last = &image;
   if (!last) return {};
   return last->prefix_identity;
-}
-
-std::size_t Prompt::Expanded(std::size_t rendered) const {
-  // Each earlier image replaced one placeholder with its rows and two delimiters.
-  std::size_t position = rendered;
-  for (const auto& image : images)
-    if (image.rendered_offset < rendered) position += image.grid.Tokens() + 1;
-  return position;
 }
 
 }  // namespace gufo::models::minimax_m31::vision

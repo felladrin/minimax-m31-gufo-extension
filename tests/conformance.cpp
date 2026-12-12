@@ -361,23 +361,41 @@ static void CheckImages(const mm::Tokenizer& tok) {
           g.w, g.h, grid.width, grid.height, grid.Tokens());
   }
 
-  // Positions after expansion and per-prefix identities.
+  // Per-prefix identities.
   v::Prompt prompt;
   v::PreparedImage a, b;
   a.grid = {56, 56};  // 4 tokens
-  a.rendered_offset = 5;
   a.offset = 6;
   a.prefix_identity.fill(1);
   b.grid = {56, 112};  // 8 tokens
-  b.rendered_offset = 9;
   b.offset = 6 + 4 + 1 + 3 + 1;  // a's rows, its end token, 3 text tokens, b's start token
   b.prefix_identity.fill(2);
   prompt.images = {a, b};
-  CHECK(prompt.Expanded(5) == 5 && prompt.Expanded(6) == 6 + 5 && prompt.Expanded(10) == 10 + 5 + 9,
-        "expanded positions");
   CHECK(prompt.IdentityForPrefix(6).empty() && prompt.IdentityForPrefix(7)[0] == 1 &&
             prompt.IdentityForPrefix(b.offset)[0] == 1 && prompt.IdentityForPrefix(b.offset + 1)[0] == 2,
         "prefix identities");
+
+  // Low detail: at most kLowDetailMaxTokens tokens; small images are unchanged.
+  const auto low = v::PlanGrid(1000, 750, v::kLowDetailMaxTokens);
+  CHECK(low.Tokens() <= v::kLowDetailMaxTokens && low.Tokens() > 200 && low.width > low.height,
+        "low detail grid %ux%u (%u tokens)", low.width, low.height, low.Tokens());
+  CHECK(v::PlanGrid(224, 224, v::kLowDetailMaxTokens) == v::PlanGrid(224, 224), "low detail keeps small images");
+
+  // The image budget is checked before any image is decoded: 52,000 one-pixel
+  // images fit an 8 MiB request but never the context.
+  const auto rejects = [](std::size_t text, std::size_t images, std::size_t context) {
+    try {
+      v::CheckImageBudget(text, images, context);
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+    return false;
+  };
+  CHECK(rejects(200, 52000, 32768), "52,000 images in a 32,768-token context are refused before decoding");
+  CHECK(!rejects(200, 10, 32768), "10 images in a 32,768-token context are accepted");
+  CHECK(!rejects(32768 - 100 * v::kMinImageSpan, 100, 32768), "an exact fit is accepted");
+  CHECK(rejects(32768 - 100 * v::kMinImageSpan + 1, 100, 32768), "one token over is refused");
+  CHECK(rejects(0, std::size_t{1} << 62, 32768), "a huge image count does not overflow the check");
 }
 
 int main(int argc, char** argv) {

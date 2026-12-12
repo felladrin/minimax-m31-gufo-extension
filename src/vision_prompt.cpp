@@ -44,13 +44,14 @@ std::string MmprojIdentity(const std::string& path) {
   return "minimax-m31-mmproj-sha256:" + hex;
 }
 
-Prompt Expand(std::span<const std::int32_t> rendered,
-              std::span<const std::shared_ptr<const std::vector<std::uint8_t>>> images,
-              std::string_view encoder_identity, std::size_t max_context) {
+Prompt Expand(std::span<const std::int32_t> rendered, std::span<const ImageInput> images,
+              std::string_view encoder_identity, std::size_t max_context, std::size_t image_budget,
+              bool size_only) {
   const auto placeholders = static_cast<std::size_t>(std::count(rendered.begin(), rendered.end(), kImageToken));
   if (placeholders != images.size())
     throw std::invalid_argument("the prompt has " + std::to_string(placeholders) + " image placeholders for " +
                                 std::to_string(images.size()) + " images");
+  CheckImageBudget(rendered.size() - placeholders, placeholders, image_budget);
   Prompt prompt;
   crypto::Sha256Hasher all;
   HashText(all, kPreprocessingVersion);
@@ -61,13 +62,11 @@ Prompt Expand(std::span<const std::int32_t> rendered,
       prompt.tokens.push_back(rendered[r]);
       continue;
     }
-    const auto& bytes = images[next++];
-    if (!bytes) throw std::invalid_argument("image without bytes");
-    const core::Image decoded = core::DecodeImage(*bytes);
+    const auto& input = images[next++];
+    if (!input.bytes) throw std::invalid_argument("image without bytes");
+    const core::Image decoded = core::DecodeImage(*input.bytes);
     PreparedImage image;
-    image.rendered_offset = static_cast<std::uint32_t>(r);
-    image.grid = PlanGrid(decoded.width, decoded.height);
-    image.pixels = std::make_shared<const core::Image>(ResizeBicubic(decoded, image.grid.width, image.grid.height));
+    image.grid = PlanGrid(decoded.width, decoded.height, input.low_detail ? kLowDetailMaxTokens : kMaxTokens);
     prompt.tokens.push_back(kImageStartToken);
     image.offset = static_cast<std::uint32_t>(prompt.tokens.size());
     prompt.tokens.insert(prompt.tokens.end(), image.grid.Tokens(), kImageToken);
@@ -75,6 +74,8 @@ Prompt Expand(std::span<const std::int32_t> rendered,
     if (prompt.tokens.size() > max_context)
       throw std::invalid_argument("the prompt with its images exceeds the context (" + std::to_string(max_context) +
                                   " tokens)");
+    if (size_only) continue;
+    image.pixels = std::make_shared<const core::Image>(ResizeBicubic(decoded, image.grid.width, image.grid.height));
     HashU32(all, image.offset);
     HashU32(all, image.grid.width);
     HashU32(all, image.grid.height);
