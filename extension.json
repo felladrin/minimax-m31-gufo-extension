@@ -1,0 +1,70 @@
+{
+  "schema": 1,
+  "name": "minimax_m31",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.76",
+  "entry": "minimax_m31_register",
+  "registration_target": "gufo_minimax_m31",
+  "depends": [],
+  "platforms": [
+    "linux"
+  ],
+  "providers": [
+    {
+      "id": "minimax-m31",
+      "capability": "text_generation",
+      "keys": [
+        "gguf:minimax-m3"
+      ],
+      "model_ids": [
+        "MiniMax-M3.1-Flash"
+      ],
+      "target": "gufo_minimax_m31_text",
+      "entry": "minimax_m31_provider_register"
+    }
+  ],
+  "options": [
+    {
+      "name": "--expert-cache-gib",
+      "type": "number",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt",
+        "chat"
+      ],
+      "providers": [
+        "minimax-m31"
+      ],
+      "help": "Device memory for cached routed experts, in GiB (default: sized from the memory budget)"
+    },
+    {
+      "name": "--prefill-ubatch",
+      "type": "integer",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt",
+        "chat"
+      ],
+      "providers": [
+        "minimax-m31"
+      ],
+      "help": "Prompt tokens per prefill pass (default: 16384)"
+    }
+  ],
+  "targets": {
+    "gufo_minimax_m31": {
+      "requires": []
+    },
+    "gufo_minimax_m31_text": {
+      "requires": [
+        "hip"
+      ]
+    }
+  },
+  "licenses": [
+    "LICENSE",
+    "third_party/ggml/LICENSE"
+  ]
+}
