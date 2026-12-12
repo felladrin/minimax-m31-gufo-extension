@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <stdexcept>
 
@@ -21,10 +22,34 @@ struct GgufDeleter {
   void operator()(gguf_context* g) const { gguf_free(g); }
 };
 
-std::uint32_t U32(const gguf_context* g, const char* key) {
+int64_t Key(const gguf_context* g, const char* key, gguf_type type, bool required = true) {
   const int64_t id = gguf_find_key(g, key);
-  if (id < 0) Fail(std::string("missing ") + key);
-  return gguf_get_val_u32(g, id);
+  if (id < 0) {
+    if (required) Fail(std::string("missing ") + key);
+    return id;
+  }
+  if (gguf_get_kv_type(g, id) != type) Fail(std::string(key) + " has the wrong type");
+  return id;
+}
+
+std::uint32_t U32(const gguf_context* g, const char* key) {
+  return gguf_get_val_u32(g, Key(g, key, GGUF_TYPE_UINT32));
+}
+
+// Checks a weight's shape and type before anything is allocated, so a wrong
+// file fails with its tensor's name instead of a ggml assertion in a graph.
+void Expect(const ggml_tensor* t, std::initializer_list<int64_t> ne, bool matrix) {
+  int d = 0;
+  for (const int64_t n : ne) {
+    if (t->ne[d] != n)
+      Fail(std::string(t->name) + " has dimension " + std::to_string(d) + " = " + std::to_string(t->ne[d]) +
+           ", expected " + std::to_string(n));
+    ++d;
+  }
+  for (; d < GGML_MAX_DIMS; ++d)
+    if (t->ne[d] != 1) Fail(std::string(t->name) + " has too many dimensions");
+  const bool ok = t->type == GGML_TYPE_F32 || (matrix && (t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16));
+  if (!ok) Fail(std::string(t->name) + " has type " + ggml_type_name(t->type) + (matrix ? ", expected F32, F16 or BF16" : ", expected F32"));
 }
 
 std::array<float, 3> Triple(const gguf_context* g, const char* key) {
@@ -63,21 +88,24 @@ Encoder::Encoder(const std::string& path, ggml_backend* backend, bool flash_atte
   if (!backend_) Fail("no backend");
   std::unique_ptr<gguf_context, GgufDeleter> g(gguf_init_from_file(path.c_str(), {true, &meta_}));
   if (!g) Fail("cannot read " + path);
-  const int64_t type_id = gguf_find_key(g.get(), "clip.projector_type");
-  if (type_id < 0 || std::string(gguf_get_val_str(g.get(), type_id)) != "minimax_m3")
+  const int64_t type_id = Key(g.get(), "clip.projector_type", GGUF_TYPE_STRING);
+  if (std::string(gguf_get_val_str(g.get(), type_id)) != "minimax_m3")
     Fail("not a MiniMax-M3 projector (clip.projector_type must be minimax_m3)");
   n_embd_ = static_cast<int>(U32(g.get(), "clip.vision.embedding_length"));
   n_head_ = static_cast<int>(U32(g.get(), "clip.vision.attention.head_count"));
   n_layer_ = static_cast<int>(U32(g.get(), "clip.vision.block_count"));
   n_ff_ = static_cast<int>(U32(g.get(), "clip.vision.feed_forward_length"));
   if (U32(g.get(), "clip.vision.patch_size") != kPatch) Fail("patch size is not 14");
-  if (const int64_t id = gguf_find_key(g.get(), "clip.vision.spatial_merge_size"); id >= 0 && gguf_get_val_u32(g.get(), id) != kMerge)
+  if (const int64_t id = Key(g.get(), "clip.vision.spatial_merge_size", GGUF_TYPE_UINT32, false);
+      id >= 0 && gguf_get_val_u32(g.get(), id) != kMerge)
     Fail("spatial merge size is not 2");
-  if (const int64_t id = gguf_find_key(g.get(), "clip.vision.attention.layer_norm_epsilon"); id >= 0)
+  if (const int64_t id = Key(g.get(), "clip.vision.attention.layer_norm_epsilon", GGUF_TYPE_FLOAT32, false); id >= 0)
     eps_ = gguf_get_val_f32(g.get(), id);
   mean_ = Triple(g.get(), "clip.vision.image_mean");
   std_ = Triple(g.get(), "clip.vision.image_std");
-  if (n_head_ <= 0 || n_embd_ % n_head_ != 0) Fail("bad head count");
+  if (n_embd_ <= 0 || n_layer_ <= 0 || n_ff_ <= 0 || n_head_ <= 0 || n_embd_ % n_head_ != 0 ||
+      (n_embd_ / n_head_) % 2 != 0)
+    Fail("bad width, depth or head count");
 
   // Weight tensors in their own context, allocated on the backend, then read
   // from the file.
@@ -88,6 +116,47 @@ Encoder::Encoder(const std::string& path, ggml_backend* backend, bool flash_atte
     ggml_tensor* dst = ggml_dup_tensor(weights_, src);
     ggml_set_name(dst, src->name);
   }
+  patch0_ = Get("v.patch_embd.weight");
+  patch1_ = Get("v.patch_embd.weight.1");
+  pre_ln_w_ = Get("v.pre_ln.weight");
+  pre_ln_b_ = Get("v.pre_ln.bias");
+  for (int l = 0; l < n_layer_; ++l) {
+    const auto b = "v.blk." + std::to_string(l) + ".";
+    layers_.push_back({Get(b + "ln1.weight"), Get(b + "ln1.bias"), Get(b + "attn_q.weight"), Get(b + "attn_q.bias"),
+                       Get(b + "attn_k.weight"), Get(b + "attn_k.bias"), Get(b + "attn_v.weight"),
+                       Get(b + "attn_v.bias"), Get(b + "attn_out.weight"), Get(b + "attn_out.bias"),
+                       Get(b + "ln2.weight"), Get(b + "ln2.bias"), Get(b + "ffn_up.weight"), Get(b + "ffn_up.bias"),
+                       Get(b + "ffn_down.weight"), Get(b + "ffn_down.bias")});
+  }
+  mm1_w_ = Get("mm.1.weight");
+  mm1_b_ = Get("mm.1.bias");
+  mm2_w_ = Get("mm.2.weight");
+  mm2_b_ = Get("mm.2.bias");
+  fc1_w_ = Get("mm.merger.fc1.weight");
+  fc1_b_ = Get("mm.merger.fc1.bias");
+  fc2_w_ = Get("mm.merger.fc2.weight");
+  fc2_b_ = Get("mm.merger.fc2.bias");
+  proj_dim_ = static_cast<int>(fc2_b_->ne[0]);
+  const int64_t E = n_embd_, F = n_ff_, P = mm2_w_->ne[1], D = proj_dim_, k = kPatch;
+  Expect(patch0_, {k, k, 3, E}, true);
+  Expect(patch1_, {k, k, 3, E}, true);
+  Expect(pre_ln_w_, {E}, false);
+  Expect(pre_ln_b_, {E}, false);
+  for (const Layer& L : layers_) {
+    for (ggml_tensor* t : {L.ln1_w, L.ln1_b, L.ln2_w, L.ln2_b, L.q_b, L.k_b, L.v_b, L.o_b, L.down_b}) Expect(t, {E}, false);
+    for (ggml_tensor* t : {L.q_w, L.k_w, L.v_w, L.o_w}) Expect(t, {E, E}, true);
+    Expect(L.up_w, {E, F}, true);
+    Expect(L.up_b, {F}, false);
+    Expect(L.down_w, {F, E}, true);
+  }
+  Expect(mm1_w_, {E, P}, true);
+  Expect(mm1_b_, {P}, false);
+  Expect(mm2_w_, {P, P}, true);
+  Expect(mm2_b_, {P}, false);
+  Expect(fc1_w_, {P * kMerge * kMerge, D}, true);
+  Expect(fc1_b_, {D}, false);
+  Expect(fc2_w_, {D, D}, true);
+  Expect(fc2_b_, {D}, false);
   buffer_ = ggml_backend_alloc_ctx_tensors(weights_, backend_);
   if (!buffer_) Fail("cannot allocate the weights on the backend");
   ggml_backend_buffer_set_usage(buffer_, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -110,28 +179,6 @@ Encoder::Encoder(const std::string& path, ggml_backend* backend, bool flash_atte
     std::fclose(f);
   }
 
-  patch0_ = Get("v.patch_embd.weight");
-  patch1_ = Get("v.patch_embd.weight.1");
-  pre_ln_w_ = Get("v.pre_ln.weight");
-  pre_ln_b_ = Get("v.pre_ln.bias");
-  for (int l = 0; l < n_layer_; ++l) {
-    const auto b = "v.blk." + std::to_string(l) + ".";
-    layers_.push_back({Get(b + "ln1.weight"), Get(b + "ln1.bias"), Get(b + "attn_q.weight"), Get(b + "attn_q.bias"),
-                       Get(b + "attn_k.weight"), Get(b + "attn_k.bias"), Get(b + "attn_v.weight"),
-                       Get(b + "attn_v.bias"), Get(b + "attn_out.weight"), Get(b + "attn_out.bias"),
-                       Get(b + "ln2.weight"), Get(b + "ln2.bias"), Get(b + "ffn_up.weight"), Get(b + "ffn_up.bias"),
-                       Get(b + "ffn_down.weight"), Get(b + "ffn_down.bias")});
-  }
-  mm1_w_ = Get("mm.1.weight");
-  mm1_b_ = Get("mm.1.bias");
-  mm2_w_ = Get("mm.2.weight");
-  mm2_b_ = Get("mm.2.bias");
-  fc1_w_ = Get("mm.merger.fc1.weight");
-  fc1_b_ = Get("mm.merger.fc1.bias");
-  fc2_w_ = Get("mm.merger.fc2.weight");
-  fc2_b_ = Get("mm.merger.fc2.bias");
-  proj_dim_ = static_cast<int>(fc2_b_->ne[0]);
-  if (fc1_w_->ne[0] != mm2_w_->ne[1] * kMerge * kMerge) Fail("merger input is not 4 projected patches");
   alloc_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
 }
 
