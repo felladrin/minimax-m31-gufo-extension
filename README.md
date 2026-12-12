@@ -4,6 +4,8 @@ A [Gufo](https://gufo.blog) extension that serves [MiniMax-M3.1-Flash](https://h
 
 It reads the [unsloth/MiniMax-M3.1-Flash-GGUF](https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF) `UD-IQ2_XXS` files (125.7 GiB) and streams the routed experts from the NVMe through a cache in GPU memory.
 
+Files with NVFP4 experts load too (`UD-IQ3_S` has them in three layers, each with a per-expert `.scale` tensor), but all the numbers below are from `UD-IQ2_XXS`.
+
 Status: 0.1.0, experimental. Text, images and tool calls.
 
 ## Numbers
