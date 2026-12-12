@@ -38,10 +38,10 @@ The build vendors ggml and compiles for several minutes (`CMAKE_BUILD_PARALLEL_L
 
 Provider options (`serve`, `prompt`, `chat`, `bench`):
 
-| Option | Default | Meaning |
-| --- | --- | --- |
-| `--expert-cache-gib` | 40 | GPU memory for cached routed experts |
-| `--prefill-ubatch` | 16384 | Prompt tokens per prefill pass |
+| Option | Default | Range | Meaning |
+| --- | --- | --- | --- |
+| `--expert-cache-gib` | 40 | 0-120 | GPU memory for cached routed experts |
+| `--prefill-ubatch` | 16384 | 1-32768 | Prompt tokens per prefill pass |
 
 Tool calls use Gufo's JSON form (`<tool_call>{"name": ..., "arguments": {...}}</tool_call>`), not MiniMax's native syntax, because MiniMax closes each argument with its own key tag (`]<]minimax[>[</city>`) and Gufo's tagged-argument grammar can't express that yet. So, tool-call quality may be lower than with the native format.
 
@@ -79,16 +79,25 @@ With `-c 32768` and the default 40 GiB expert cache, the run above used about 62
 
 ## Tests
 
-`tests/run_cpu_tests.sh` runs CPU-only checks (no GPU) inside the `gufo-runtime` container, against references in `tests/data`:
+`tests/run_cpu_tests.sh` runs CPU-only checks (no GPU) inside the `gufo-runtime` container, against references in `tests/data`. It takes the GGUF's first shard (the other shards must be next to it, because the configuration check reads the metadata of all of them, not the weights) and a build directory of this extension made with Gufo's SDK, which `tests/build_sdk.sh` creates (it builds only the vendored ggml libraries the checks link):
+
+```sh
+podman run --rm -v "$PWD":/ext:ro -v /path/to/model:/model:ro ghcr.io/gufo-org/toolboxes/gufo-runtime:0.41.0 sh -c \
+  '/ext/tests/build_sdk.sh /tmp/build && /ext/tests/run_cpu_tests.sh /model/MiniMax-M3.1-Flash-UD-IQ2_XXS-00001-of-00004.gguf /tmp/build'
+```
+
+What it checks:
 
 - Configuration: the 23 hyperparameters in the GGUF equal the original `config.json` (MiniMaxAI/MiniMax-M3.1-Flash at `ce7f4df8`), and the probe refuses other architectures, partial indexers and other routing.
 - Tokenizer: 24 corpus lines (scripts, emoji, code, whitespace runs) tokenize exactly like llama.cpp's `llama-tokenize`.
 - Chat template: 10 conversations render to the same text and tokens as llama.cpp's Jinja engine running the model's template.
 - Images: placeholders, image token ids and image sizes match llama.cpp's `mtmd`, and a request with more images than the context could hold is refused before any image is decoded.
 
-`tests/make_references.sh` regenerates the references from a CPU-only llama.cpp build.
+`tests/make_references.sh` regenerates the tokenizer and chat template references from a CPU-only llama.cpp build, and `tests/make_config_expected.py` regenerates `tests/data/hf-config-expected.txt` from the original `config.json`.
 
 `tests/run_vision_check.sh` compares the vision encoder (on the CPU) with llama.cpp's `mtmd` on four synthetic images. Linked against llama.cpp's own ggml, the rows are identical; on the vendored ggml (different BF16 kernels), the lowest row cosine similarity is 0.9988.
+
+`proto/` has the standalone prototype of the engine (`mm31.cpp`, from before it became a Gufo extension) and the scripts I used to compare it with llama.cpp (`ref.py`, `compare.py`). You don't need it to run the extension. To build it, pass `-DLLAMA_CPP_DIR=/path/to/llama.cpp` (it builds that checkout's ggml).
 
 ## Licenses
 
