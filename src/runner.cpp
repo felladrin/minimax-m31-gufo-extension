@@ -621,11 +621,14 @@ public:
       const ext::ChatRequest& request) const override {
     switch (ResolveThinking(request.reasoning)) {
       case ThinkingMode::kOn:
+      // Adaptive output starts with `<mm:think>` or skips reasoning with a bare
+      // `</mm:think>`. kAuto would leave that closer in the content (and its
+      // grammar would refuse it); kThought drops a repeated opener and ends an
+      // empty reasoning block at the closer.
+      case ThinkingMode::kAdaptive:
         return ext::InitialOutputState::kThought;
       case ThinkingMode::kOff:
         return ext::InitialOutputState::kTextAfterThought;
-      case ThinkingMode::kAdaptive:
-        break;
     }
     return ext::InitialOutputState::kAuto;
   }

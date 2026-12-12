@@ -18,6 +18,7 @@
 #include "ggml-cuda.h"
 #include "gguf.h"
 
+#include <gufo/ext/experimental/host_allocations.hpp>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -301,6 +302,12 @@ struct HostArea {
 };
 
 static HostArea g_host[2];
+// Every host buffer the GPU reads comes from here: anonymous pages with a long-term pin. hipHostMalloc pages
+// and pageable copies (including from the mapped GGUF) stay movable, and each compaction or swap of them evicts
+// all of the process's GPU queues (Gufo src/runtime/hip/host_allocations.hpp).
+static gufo::hip::HostAllocations g_pinned;
+static char* g_one = nullptr;      // one expert, for misses read on the forward thread
+static char* g_adm_one = nullptr;  // one expert, for the admission worker
 static std::thread g_pref;
 
 static void read_expert_into(const ExpertLayer& X, int e, char* dst) {
@@ -400,13 +407,14 @@ static void init_experts(double cache_gib) {
   }
   for (int a = 0; a < 2; ++a) {
     g_host[a].size = stage_max;
-    HIP_OK(hipHostMalloc((void**)&g_host[a].mem, stage_max, hipHostMallocDefault));
+    HIP_OK(g_pinned.Allocate(&g_host[a].mem, stage_max));
   }
-  g_staging_bytes = ggml_backend_buffer_get_size(g_stage_buf) + 2 * stage_max;
+  HIP_OK(g_pinned.Allocate(&g_one, per_expert_max));
+  HIP_OK(g_pinned.Allocate(&g_adm_one, per_expert_max));
+  g_staging_bytes = ggml_backend_buffer_get_size(g_stage_buf) + 2 * stage_max + 2 * per_expert_max;
   fprintf(stderr, "minimax-m31: expert cache: %d slots per layer (%.2f GiB), staging %.2f GiB, pinned host %.2f GiB\n",
           g_slots, ggml_backend_buffer_get_size(g_slot_buf) / 1073741824.0,
           ggml_backend_buffer_get_size(g_stage_buf) / 1073741824.0, 2 * stage_max / 1073741824.0);
-  (void)per_expert_max;
   (void)n_moe;
 }
 
@@ -442,15 +450,9 @@ static void route_to_slots(int l, const std::vector<int32_t>& ids, std::vector<i
     });
     size_t vi = 0;
     const size_t eb = expert_bytes(X);
-    // pinned scratch for the misses (a pageable buffer made each copy several times slower)
-    static char* pinned = nullptr;
-    static size_t pinned_size = 0;
-    if (pinned_size < eb * miss.size()) {
-      if (pinned) HIP_OK(hipHostFree(pinned));
-      pinned_size = eb * miss.size();
-      HIP_OK(hipHostMalloc((void**)&pinned, pinned_size, hipHostMallocDefault));
-    }
-    char* tmp_data = pinned;
+    // pinned scratch for the misses: prefill areas are idle outside a sweep and hold a whole layer
+    if (g_pref.joinable()) die("expert slots filled during a sweep");
+    char* tmp_data = g_host[0].mem;
     double t0 = now_s();
     std::atomic<size_t> next{0};
     std::vector<std::thread> rd;
@@ -507,11 +509,10 @@ static void fill_staging(int l, int a, const std::vector<int32_t>& ids, int host
       X.score[s] = X.score[s] * 0.98 + std::min(cnt[e], 64) / 16.0;
     } else {
       if (!H || H->pos[e] == SIZE_MAX) {  // not prefetched
-        std::vector<char> tmp(expert_bytes(X));
-        read_expert_into(X, e, tmp.data());
+        read_expert_into(X, e, g_one);
         size_t o = 0;
         for (int p = 0; p < 3; ++p) {
-          HIP_OK(hipMemcpy(tdata(X.stage[a][p], (size_t)e * X.eb[p]), tmp.data() + o, X.eb[p], hipMemcpyHostToDevice));
+          HIP_OK(hipMemcpy(tdata(X.stage[a][p], (size_t)e * X.eb[p]), g_one + o, X.eb[p], hipMemcpyHostToDevice));
           o += X.eb[p];
         }
       } else {
@@ -702,10 +703,14 @@ static void admit_worker() {
       g_adm_queue.erase(g_adm_queue.begin());
     }
     ExpertLayer& X = g_ex[a.layer];
+    // through a pinned buffer: a copy straight from the mapping lets HIP register file-backed pages
+    size_t o = 0;
     for (int p = 0; p < 3; ++p) {
       const FileTensor* f = X.f[p];
-      HIP_OK(hipMemcpyAsync(tdata(X.slot[p], (size_t)a.slot * X.eb[p]), g_maps[f->file] + f->offset + (uint64_t)a.expert * X.eb[p],
-                            X.eb[p], hipMemcpyHostToDevice, g_adm_stream));
+      std::memcpy(g_adm_one + o, g_maps[f->file] + f->offset + (uint64_t)a.expert * X.eb[p], X.eb[p]);
+      HIP_OK(hipMemcpyAsync(tdata(X.slot[p], (size_t)a.slot * X.eb[p]), g_adm_one + o, X.eb[p], hipMemcpyHostToDevice,
+                            g_adm_stream));
+      o += X.eb[p];
     }
     HIP_OK(hipStreamSynchronize(g_adm_stream));
     {
@@ -716,9 +721,12 @@ static void admit_worker() {
   }
 }
 
+static double g_t_admit = 0;  // forward thread waiting for admissions
 static void admit_wait(int l) {
+  const double t = now_s();
   std::unique_lock<std::mutex> lk(g_adm_mu);
   g_adm_cv.wait(lk, [l] { return g_adm_pending[l] == 0; });
+  g_t_admit += now_s() - t;
 }
 
 static void admit_init() {
@@ -1492,6 +1500,9 @@ void Shutdown() {
   g_adm_cv.notify_all();
   g_adm_thread.join();
   if (g_pref.joinable()) g_pref.join();
+  // unregister while the HIP runtime is alive, not in static destruction
+  (void)hipDeviceSynchronize();
+  g_pinned.Reset();
 }
 
 Session* CreateSession() {
@@ -1540,7 +1551,32 @@ std::vector<float> Forward(Session* s, std::span<const std::int32_t> tokens, int
     g_layers[l].vc = s->vc[l];
     g_layers[l].ic = s->ic[l];
   }
-  return forward(std::vector<int32_t>(tokens.begin(), tokens.end()), p0);
+  // MM31_STATS: every 50 single-token calls, where decode time went (engine sections, admission waits, and the
+  // gap between calls, which is the host's time)
+  static const bool stats = getenv("MM31_STATS") != nullptr;
+  if (!stats || tokens.size() != 1) return forward(std::vector<int32_t>(tokens.begin(), tokens.end()), p0);
+  static int n = 0;
+  static double last_end = 0, wall = 0, gap = 0, a0, c0, cpu0, adm0, exp0, gr0;
+  static uint64_t uses0, hits0;
+  if (n == 0) {
+    wall = gap = 0;
+    a0 = g_tA; c0 = g_tC; cpu0 = g_t_cpu; adm0 = g_t_admit; exp0 = g_t_experts; gr0 = g_t_graph;
+    uses0 = g_st.uses; hits0 = g_st.hits;
+  }
+  const double t0 = now_s();
+  if (n > 0) gap += t0 - last_end;
+  auto out = forward(std::vector<int32_t>(tokens.begin(), tokens.end()), p0);
+  last_end = now_s();
+  wall += last_end - t0;
+  if (++n == 50) {
+    fprintf(stderr,
+            "minimax-m31: decode stats 50 tokens: forward %.2f s, gap %.2f s, A %.2f, C %.2f (CPU experts %.2f), "
+            "expert routing %.2f, admission wait %.2f, graphs %.2f, hits %.1f%%\n",
+            wall, gap, g_tA - a0, g_tC - c0, g_t_cpu - cpu0, g_t_experts - exp0, g_t_admit - adm0, g_t_graph - gr0,
+            100.0 * (g_st.hits - hits0) / std::max<uint64_t>(1, g_st.uses - uses0));
+    n = 0;
+  }
+  return out;
 }
 
 }  // namespace gufo::models::minimax_m31::engine
