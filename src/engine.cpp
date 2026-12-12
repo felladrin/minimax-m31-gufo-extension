@@ -1210,14 +1210,14 @@ static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std:
     ggml_tensor* e = ggml_get_rows(g.c, g_tok_embd, ids);
     g.sum("embd", e);
     g.expand(ggml_cpy(g.c, e, cols(g.c, g_x, T)));
-    // Image rows overwrite their placeholders' embeddings (nodes run in order).
-    for (const InputRows& r : rows) {
-      if (r.first < 0 || r.count <= 0 || r.first + r.count > T || !r.rows) die("input rows outside the batch");
-      const std::vector<float> data(r.rows, r.rows + (size_t)r.count * h.n_embd);
-      ggml_tensor* dst = ggml_view_2d(g.c, g_x, h.n_embd, r.count, g_x->nb[1], (size_t)r.first * g_x->nb[1]);
-      g.expand(ggml_cpy(g.c, g.in(GGML_TYPE_F32, {h.n_embd, r.count}, data), dst));
-    }
     run(g);
+  }
+  // Image rows overwrite their placeholders' embeddings. run() has finished the
+  // embedding graph and tensor_set is synchronous, so the order does not depend
+  // on how the backend schedules graph nodes.
+  for (const InputRows& r : rows) {
+    if (r.first < 0 || r.count <= 0 || r.first + r.count > T || !r.rows) die("input rows outside the batch");
+    ggml_backend_tensor_set(g_x, r.rows, (size_t)r.first * g_x->nb[1], (size_t)r.count * h.n_embd * sizeof(float));
   }
   int stage_area = 0, host_area = 0;
   std::vector<float> pending;  // CPU-computed expert output still to add to the hidden state
