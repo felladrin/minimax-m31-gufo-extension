@@ -4,7 +4,7 @@ A [Gufo](https://gufo.blog) extension that serves [MiniMax-M3.1-Flash](https://h
 
 It reads the [unsloth/MiniMax-M3.1-Flash-GGUF](https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF) `UD-IQ2_XXS` files (125.7 GiB) and streams the routed experts from the NVMe through a cache in GPU memory.
 
-Status: 0.1.0, experimental. Text and tool calls only (see [Limits](#limits)).
+Status: 0.1.0, experimental. Text, images and tool calls (see [Limits](#limits)).
 
 ## Numbers
 
@@ -20,6 +20,8 @@ Same machine (Strix Halo, gfx1151, 128 GB), same GGUF, a 25,773-token prompt and
 Peak GPU memory (GTT) during the Gufo run was 63,725 MiB.
 
 Output agrees with llama.cpp (`-np 1`, real sparse attention) through Gufo's HTTP API: on a 4,860-token prompt, all 16 greedy tokens match, with a max top-5 log-probability difference of 0.0205. On the 25,773-token prompt, the first 5 tokens match, then both engines hit a near-tie (two tokens 0.04 apart in log-probability) and pick different ones.
+
+With images (one image and "Describe this image in one sentence."), 3 of 4 test images give the same 16 greedy tokens as llama.cpp with `--mmproj` (max log-probability difference 0.142). The 4th one matches until a near-tie at the 4th token (" flat" or " vector", 0.06 apart in Gufo). Every description was correct (a tabby cat, tomatoes on a wooden table, a desert landscape with red mesas, a red circle and a blue rectangle on a gradient), and each request took 15 to 33 s.
 
 ## Install
 
@@ -49,6 +51,16 @@ Copy the default profile (`/usr/share/containers/seccomp.json` for podman), add 
 
 The container also needs `--ulimit memlock=-1:-1`.
 
+### Images
+
+Pass unsloth's vision projector to accept images:
+
+```sh
+gufo serve llm --model /path/to/MiniMax-M3.1-Flash-UD-IQ2_XXS-00001-of-00004.gguf --mmproj /path/to/mmproj-BF16.gguf -c 32768 -j 1
+```
+
+It adds 1.62 GiB of weights and a 147 MiB compute buffer to GPU memory. An image is resized (aspect kept, sides in multiples of 28 pixels) to 8 to 576 tokens (672 x 672 pixels at most), or to at most 324 tokens with `"detail": "low"`.
+
 ### Memory
 
 With `-c 32768` and the default 40 GiB expert cache, the run above used about 62 GiB of GTT, and the rest of the RAM went to the page cache, which holds the GGUF. So, don't run other large models next to it. A session holds up to 32,768 positions by default (153,600 bytes each, 4.7 GiB).
@@ -66,8 +78,11 @@ With `-c 32768` and the default 40 GiB expert cache, the run above used about 62
 - Configuration: the 23 hyperparameters in the GGUF equal the original `config.json` (MiniMaxAI/MiniMax-M3.1-Flash at `ce7f4df8`), and the probe refuses other architectures, partial indexers and other routing.
 - Tokenizer: 24 corpus lines (scripts, emoji, code, whitespace runs) tokenize exactly like llama.cpp's `llama-tokenize`.
 - Chat template: 10 conversations render to the same text and tokens as llama.cpp's Jinja engine running the model's template.
+- Images: placeholders, image token ids and image sizes match llama.cpp's `mtmd`, and a request with more images than the context could hold is refused before any image is decoded.
 
 `tests/make_references.sh` regenerates the references from a CPU-only llama.cpp build.
+
+`tests/run_vision_check.sh` compares the vision encoder (on the CPU) with llama.cpp's `mtmd` on four synthetic images. Linked against llama.cpp's own ggml, the rows are identical; on the vendored ggml (different BF16 kernels), the lowest row cosine similarity is 0.9988.
 
 ## Limits
 
@@ -75,7 +90,7 @@ With `-c 32768` and the default 40 GiB expert cache, the run above used about 62
 - Short prompts are slow: prefill stages every expert of every layer, whatever the prompt size, so a 204-token prompt took 44 s.
 - Tool calls use Gufo's JSON form (`<tool_call>{"name": ..., "arguments": {...}}</tool_call>`), not MiniMax's native syntax. MiniMax closes each argument with its own key tag (`]<]minimax[>[</city>`), and Gufo's tagged-argument grammar can't express that yet. So, expect lower tool-call quality than with the native format.
 - One engine per process; sessions run one at a time.
-- No vision (`mmproj`) and no speculative decoding (DSpark drafter) yet.
+- Images take 8 to 576 extra prompt positions each, on top of the slow short-prompt prefill above. No video, and no speculative decoding (DSpark drafter) yet.
 
 ## Licenses
 
