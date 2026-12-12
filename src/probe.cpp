@@ -51,7 +51,7 @@ bool Probe(std::string_view model_root) {
         !std::filesystem::is_regular_file(path, ec))
       return false;
     std::string error;
-    const auto reader = core::GgufReader::OpenFile(path, &error);
+    const auto reader = core::GgufReader::OpenFile(path, &error, {.allow_unsized_tensors = true});
     return reader != nullptr && ProbeGguf(*reader);
   } catch (...) {
     return false;

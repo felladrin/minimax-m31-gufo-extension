@@ -16,5 +16,7 @@ void minimax_m31_provider_register(gufo::ext::Registry& registry) {
       .probe_gguf = &mm::ProbeGguf,
       .create = &mm::CreateRunner,
       .sampling_defaults = &mm::ProbeSamplingDefaults,
+      // NVFP4 experts (unsloth UD-IQ3_S) are a type core cannot size; the engine reads them with ggml.
+      .accepts_unsized_tensors = true,
   });
 }

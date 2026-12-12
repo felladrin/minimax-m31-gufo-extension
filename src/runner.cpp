@@ -881,7 +881,8 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
     std::shared_ptr<const core::GgufReader> reader = options.reader;
     if (!reader) {
       std::string open_error;
-      auto owner = core::GgufReader::OpenFile(options.model_path, &open_error);
+      auto owner = core::GgufReader::OpenFile(options.model_path, &open_error,
+                                              {.allow_unsized_tensors = true});
       if (!owner)
         return fail("Failed to open GGUF: " + open_error);
       reader = std::move(owner);
