@@ -33,8 +33,13 @@ public:
   // order. `pixels` must already be resized to a vision::Grid.
   [[nodiscard]] std::vector<float> Encode(const core::Image& pixels);
 
+  // Encodes a 672x672 image (kMaxTokens, the most patches), so the compute
+  // buffer is allocated at load and ComputeBytes() is its final size.
+  void Warmup();
+
   [[nodiscard]] int Dim() const noexcept { return proj_dim_; }
   [[nodiscard]] std::size_t WeightBytes() const noexcept { return weight_bytes_; }
+  [[nodiscard]] std::size_t ComputeBytes() const;
 
 private:
   struct Layer {

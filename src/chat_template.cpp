@@ -119,6 +119,22 @@ std::string ToolDefinition(const ext::ChatTool& tool) {
   return function.tojson();
 }
 
+// Client text with one `]<]image[>[` at each image's byte offset, as the
+// template's visible_text renders image items; the runner expands each into
+// the image's rows.
+void Content(Builder& out, const ext::ChatMessage& message) {
+  const std::string_view content = message.content;
+  std::size_t at = 0;
+  for (const auto& image : message.images) {
+    if (image.offset < at || image.offset > content.size())
+      throw std::invalid_argument("image offsets are out of order");
+    out.Text(content.substr(at, image.offset - at));
+    out.Frame(kImagePlaceholder);
+    at = image.offset;
+  }
+  out.Text(content.substr(at));
+}
+
 // Strips leading and trailing newlines, as Python's str.strip('\n').
 std::string_view StripNewlines(std::string_view text) {
   while (!text.empty() && text.front() == '\n')
@@ -166,8 +182,8 @@ std::vector<PromptPiece> RenderChat(const ext::ChatRequest& request,
   // The developer turn: the client's system message and the tools.
   out.Frame(kBos);
   out.Frame("developer\n");
-  if (developer && !developer->content.empty())
-    out.Text(developer->content);
+  if (developer && (!developer->content.empty() || !developer->images.empty()))
+    Content(out, *developer);
   else
     out.Frame("You are a helpful assistant.");
   if (!request.tools.empty()) {
@@ -190,6 +206,8 @@ std::vector<PromptPiece> RenderChat(const ext::ChatRequest& request,
     const auto& message = messages[i];
     switch (message.role) {
       case ChatRole::kAssistant: {
+        if (!message.images.empty())
+          throw std::invalid_argument("MiniMax-M3.1 takes images in user, system and tool messages only");
         out.Frame(kBos);
         out.Frame("ai\n");
         std::string_view content = message.content;
@@ -229,7 +247,7 @@ std::vector<PromptPiece> RenderChat(const ext::ChatRequest& request,
         if (i == first || messages[i - 1].role != ChatRole::kTool)
           out.Frame(std::string(kBos) + "tool");
         out.Frame("\n<response>");
-        out.Text(message.content);
+        Content(out, message);
         out.Frame("</response>");
         if (i + 1 == messages.size() || messages[i + 1].role != ChatRole::kTool) {
           out.Frame(kEos);
@@ -241,8 +259,8 @@ std::vector<PromptPiece> RenderChat(const ext::ChatRequest& request,
       case ChatRole::kDeveloper:
         out.Frame(kBos);
         out.Frame("developer\n");
-        if (!message.content.empty())
-          out.Text(message.content);
+        if (!message.content.empty() || !message.images.empty())
+          Content(out, message);
         else
           out.Frame("You are a helpful assistant.");
         out.Text(message.framing_suffix);
@@ -252,7 +270,7 @@ std::vector<PromptPiece> RenderChat(const ext::ChatRequest& request,
       case ChatRole::kUser:
         out.Frame(kBos);
         out.Frame("user\n");
-        out.Text(message.content);
+        Content(out, message);
         out.Text(message.framing_suffix);
         out.Frame(kEos);
         out.Frame("\n");

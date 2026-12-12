@@ -12,6 +12,8 @@
 #include <gufo/ext/host_budget.hpp>
 #include <gufo/ext/transfer_pool.hpp>
 #include <limits>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -24,6 +26,8 @@
 #include "engine.hpp"
 #include "text_contract.hpp"
 #include "tokenizer.hpp"
+#include "vision.hpp"
+#include "vision_encoder.hpp"
 
 namespace gufo::models::minimax_m31 {
 namespace {
@@ -466,15 +470,37 @@ void Slot::BeforeRelease() noexcept {
   guard.BeforeRelease(kRowsId, 0, adapter.Context());
 }
 
+// A prompt with images: their pixels and where their rows go.
+struct ImageContext final : ext::TextPromptContext {
+  std::shared_ptr<const vision::Prompt> prompt;
+};
+
 class State final : public ext::TextRunnerState {
 public:
   State(Adapter& adapter, Slot& slot) : adapter_(&adapter), slot_(&slot) {}
   void Invalidate() noexcept override { (void)adapter_->Invalidate(*slot_); }
   Slot& slot() const { return *slot_; }
 
+  // The current request's images; each is encoded on its first prefill step.
+  void SetImages(std::shared_ptr<const vision::Prompt> prompt) {
+    if (prompt != images_) {
+      images_ = std::move(prompt);
+      embeddings_.clear();
+    }
+  }
+  const vision::Prompt* images() const { return images_.get(); }
+  const std::vector<float>& Embedding(vision::Encoder& encoder, std::size_t index) {
+    auto& rows = embeddings_[index];
+    if (rows.empty())
+      rows = encoder.Encode(*images_->images.at(index).pixels);
+    return rows;
+  }
+
 private:
   Adapter* adapter_;
   Slot* slot_;
+  std::shared_ptr<const vision::Prompt> images_;
+  std::map<std::size_t, std::vector<float>> embeddings_;
 };
 
 State& RequireState(ext::TextRunnerState& state) {
@@ -491,12 +517,15 @@ class Runner final : public ext::HipTextModelRunner {
 public:
   Runner(std::unique_ptr<Tokenizer> tokenizer, std::uint32_t context,
          std::size_t sessions, std::string fingerprint,
-         std::optional<sampling::TextSamplingDefaults> sampling_defaults)
+         std::optional<sampling::TextSamplingDefaults> sampling_defaults,
+         std::shared_ptr<vision::Encoder> vision, std::string vision_identity)
       : tokenizer_(std::move(tokenizer)),
         namespace_token_(tokenizer_->Find(kNs)),
         context_(context),
         sessions_(sessions),
-        sampling_defaults_(std::move(sampling_defaults)) {
+        sampling_defaults_(std::move(sampling_defaults)),
+        vision_(std::move(vision)),
+        vision_identity_(std::move(vision_identity)) {
     std::ostringstream id;
     id << "schema=gufo-text-continuation-v2\n"
        << "model_kind=minimax-m31\n";
@@ -547,6 +576,7 @@ public:
         .max_context = context_,
         .capabilities =
             ext::TextRunnerCapabilities{
+                .supports_vision = vision_ != nullptr,
                 .incremental_prefill = true,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
@@ -565,9 +595,11 @@ public:
     std::optional<std::size_t> capacity;
     if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess)
       capacity = free_bytes;
+    const std::size_t vision_bytes =
+        vision_ ? vision_->WeightBytes() + vision_->ComputeBytes() : 0;
     return {
-        .resident_weights_bytes = info.resident_bytes +
-                                  info.expert_cache_bytes + info.staging_bytes,
+        .resident_weights_bytes = info.resident_bytes + info.expert_cache_bytes +
+                                  info.staging_bytes + vision_bytes,
         .state_capacity_bytes = capacity,
         .per_request_state_bytes = info.session_bytes,
         .temporary_scratch_bytes = std::nullopt,
@@ -617,6 +649,50 @@ public:
       const ext::ChatRequest& request) const override {
     return JoinPieces(RenderChat(request));
   }
+  std::optional<ext::TextPreparedPrompt> PreparePrompt(
+      const ext::ChatRequest& request) const override {
+    if (!HasImages(request)) {
+      auto tokens = RenderAndTokenize(request);
+      if (!tokens)
+        return std::nullopt;
+      return ext::TextPreparedPrompt{std::move(*tokens), nullptr};
+    }
+    auto expanded = ExpandImages(request, context_);
+    if (!expanded)
+      return std::nullopt;
+    auto prompt = std::make_shared<const vision::Prompt>(std::move(*expanded));
+    auto context = std::make_shared<ImageContext>();
+    context->cache_identity = prompt->cache_identity;
+    // A prefix that ends before an image's first row holds only the earlier images.
+    for (const auto& image : prompt->images) {
+      const auto identity = prompt->IdentityForPrefix(image.offset);
+      context->cache_prefixes.push_back({image.offset, {identity.begin(), identity.end()}});
+    }
+    context->prompt = prompt;
+    return ext::TextPreparedPrompt{Convert(prompt->tokens), std::move(context)};
+  }
+  std::optional<std::size_t> CountPromptTokens(
+      const ext::ChatRequest& request) const override {
+    if (!HasImages(request))
+      return ext::TextModelRunner::CountPromptTokens(request);
+    // Sized without a context limit, so oversized prompts can still be reported.
+    const auto expanded = ExpandImages(request, std::numeric_limits<std::size_t>::max());
+    if (!expanded)
+      return std::nullopt;
+    return expanded->tokens.size();
+  }
+  void SetPromptContext(
+      ext::TextRunnerState& state,
+      std::shared_ptr<const ext::TextPromptContext> context) const override {
+    std::shared_ptr<const vision::Prompt> prompt;
+    if (context) {
+      const auto* images = dynamic_cast<const ImageContext*>(context.get());
+      if (!images)
+        throw std::invalid_argument("invalid MiniMax prompt context");
+      prompt = images->prompt;
+    }
+    RequireState(state).SetImages(std::move(prompt));
+  }
   ext::InitialOutputState InitialOutputState(
       const ext::ChatRequest& request) const override {
     switch (ResolveThinking(request.reasoning)) {
@@ -657,7 +733,32 @@ public:
     tokens.reserve(consumed);
     for (std::size_t i = offset; i < offset + consumed; ++i)
       tokens.push_back(Token(prompt[i]));
-    Evaluate(slot, tokens);
+    // The rows of the images this step covers; attention is causal, so a step
+    // may end inside an image.
+    std::vector<engine::InputRows> rows;
+    auto& minimax = RequireState(state);
+    if (const auto* images = minimax.images()) {
+      const auto dim = static_cast<std::size_t>(vision_ ? vision_->Dim() : 0);
+      for (std::size_t i = 0; i < images->images.size(); ++i) {
+        const auto& image = images->images[i];
+        const std::size_t first = image.offset, end = first + image.grid.Tokens();
+        if (end <= offset || first >= offset + consumed)
+          continue;
+        if (!vision_)
+          throw std::logic_error("MiniMax image prompt without an encoder");
+        if (end > prompt.size() || prompt[first] != vision::kImageToken)
+          throw std::logic_error("MiniMax image rows do not match the prompt");
+        const std::vector<float>* embedding = nullptr;
+        {
+          const std::lock_guard lock(engine_mutex_);
+          embedding = &minimax.Embedding(*vision_, i);
+        }
+        const std::size_t from = std::max(first, offset), to = std::min(end, offset + consumed);
+        rows.push_back({static_cast<int>(from - offset), static_cast<int>(to - from),
+                        embedding->data() + (from - first) * dim});
+      }
+    }
+    Evaluate(slot, tokens, rows);
     return {.consumed_tokens = consumed,
             .decode_ready = slot.position == prompt.size()};
   }
@@ -707,12 +808,33 @@ private:
       throw std::invalid_argument("MiniMax token id out of range");
     return static_cast<std::int32_t>(token);
   }
-  void Evaluate(Slot& slot, std::span<const std::int32_t> tokens) const {
+  static bool HasImages(const ext::ChatRequest& request) {
+    return std::ranges::any_of(request.messages,
+                               [](const auto& m) { return !m.images.empty(); });
+  }
+  // The rendered prompt with each image placeholder expanded into its rows.
+  std::optional<vision::Prompt> ExpandImages(const ext::ChatRequest& request,
+                                             std::size_t max_context) const {
+    if (!vision_)
+      throw std::invalid_argument(
+          "image input requires MiniMax-M3.1's vision projector (--mmproj mmproj-BF16.gguf)");
+    const auto rendered = RenderAndTokenize(request);
+    if (!rendered)
+      return std::nullopt;
+    const std::vector<std::int32_t> tokens(rendered->begin(), rendered->end());
+    std::vector<std::shared_ptr<const std::vector<std::uint8_t>>> images;
+    for (const auto& message : request.messages)
+      for (const auto& image : message.images)
+        images.push_back(image.bytes);
+    return vision::Expand(tokens, images, vision_identity_, max_context);
+  }
+  void Evaluate(Slot& slot, std::span<const std::int32_t> tokens,
+                std::span<const engine::InputRows> rows = {}) const {
     const std::lock_guard lock(engine_mutex_);
     const auto first = slot.position;
     slot.BeforeWrite(first, first + tokens.size());
     try {
-      slot.logits = engine::Forward(slot.session, tokens, static_cast<int>(first));
+      slot.logits = engine::Forward(slot.session, tokens, static_cast<int>(first), rows);
     } catch (...) {
       // Rows past the frontier may hold partial writes; the frontier stays.
       slot.logits.clear();
@@ -727,6 +849,8 @@ private:
   std::size_t sessions_;
   std::optional<sampling::TextSamplingDefaults> sampling_defaults_;
   cache::Identity identity_;
+  std::shared_ptr<vision::Encoder> vision_;
+  std::string vision_identity_;
   mutable std::mutex engine_mutex_;
 };
 
@@ -743,8 +867,6 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   try {
     if (options.speculative.backend != ext::TextSpeculativeBackend::kDisabled)
       return fail("MiniMax-M3.1 has no speculative decoding yet");
-    if (!options.vision_model_path.empty())
-      return fail("MiniMax-M3.1 image input is not supported yet");
     if (options.session_count == 0)
       return fail("HTTP session count must be at least one");
     std::shared_ptr<const core::GgufReader> reader = options.reader;
@@ -766,13 +888,32 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
                                  : kDefaultContext;
     ApplyProviderOptions(options.provider_options, engine_options);
     engine::Load(engine_options);
+    // Vision is opt-in: only an explicit --mmproj loads it (1.62 GiB of BF16
+    // weights on the GPU, plus its compute buffer, allocated here).
+    std::shared_ptr<vision::Encoder> vision;
+    std::string vision_identity;
+    if (!options.vision_model_path.empty()) {
+      try {
+        vision = std::make_shared<vision::Encoder>(options.vision_model_path,
+                                                   engine::Backend(), true);
+        if (vision->Dim() != engine::GetInfo().n_embd)
+          throw std::runtime_error("projector width " + std::to_string(vision->Dim()) +
+                                   " is not the model's");
+        vision->Warmup();
+        vision_identity = vision::MmprojIdentity(options.vision_model_path);
+      } catch (const std::exception& e) {
+        return fail(std::string("Invalid MiniMax-M3.1 --mmproj: ") + e.what());
+      }
+      Log("vision projector loaded: " + std::to_string(vision->WeightBytes()) +
+          " weight bytes, " + std::to_string(vision->ComputeBytes()) + " compute bytes");
+    }
     std::string fingerprint = options.disk_cache.model_artifact_fingerprint;
     if (!options.disk_cache.directory.empty() && fingerprint.empty())
       fingerprint = core::GgufIdentityHex(*reader);
     return std::make_shared<Runner>(
         std::move(tokenizer), static_cast<std::uint32_t>(engine_options.context),
         options.session_count, std::move(fingerprint),
-        ProbeSamplingDefaults(*reader));
+        ProbeSamplingDefaults(*reader), std::move(vision), std::move(vision_identity));
   } catch (const std::exception& e) {
     return fail(std::string("MiniMax-M3.1 load failed: ") + e.what());
   }

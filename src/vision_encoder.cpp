@@ -142,6 +142,13 @@ Encoder::~Encoder() {
   if (meta_) ggml_free(meta_);
 }
 
+void Encoder::Warmup() {
+  const std::uint32_t side = kFactor * 24;  // 24 x 24 = kMaxTokens
+  (void)Encode(core::Image{side, side, std::vector<std::uint8_t>(std::size_t{side} * side * 3, 0)});
+}
+
+std::size_t Encoder::ComputeBytes() const { return ggml_gallocr_get_buffer_size(alloc_, 0); }
+
 ggml_tensor* Encoder::Get(const std::string& name) const {
   ggml_tensor* t = ggml_get_tensor(weights_, name.c_str());
   if (!t) Fail("missing tensor " + name);

@@ -1195,7 +1195,7 @@ static bool g_dbg = getenv("MM31_DEBUG") != nullptr;
 #define DBG(...) do { if (g_dbg) { fprintf(stderr, __VA_ARGS__); fflush(stderr); } } while (0)
 static double g_t_graph = 0, g_t_experts = 0, g_tA = 0, g_tB = 0, g_tC = 0, g_t_cpu = 0;
 
-static std::vector<float> forward(const std::vector<int32_t>& toks, int p0) {
+static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std::span<const InputRows> rows = {}) {
   const Hparams& h = g_hp;
   Step s;
   s.p0 = p0;
@@ -1210,6 +1210,13 @@ static std::vector<float> forward(const std::vector<int32_t>& toks, int p0) {
     ggml_tensor* e = ggml_get_rows(g.c, g_tok_embd, ids);
     g.sum("embd", e);
     g.expand(ggml_cpy(g.c, e, cols(g.c, g_x, T)));
+    // Image rows overwrite their placeholders' embeddings (nodes run in order).
+    for (const InputRows& r : rows) {
+      if (r.first < 0 || r.count <= 0 || r.first + r.count > T || !r.rows) die("input rows outside the batch");
+      const std::vector<float> data(r.rows, r.rows + (size_t)r.count * h.n_embd);
+      ggml_tensor* dst = ggml_view_2d(g.c, g_x, h.n_embd, r.count, g_x->nb[1], (size_t)r.first * g_x->nb[1]);
+      g.expand(ggml_cpy(g.c, g.in(GGML_TYPE_F32, {h.n_embd, r.count}, data), dst));
+    }
     run(g);
   }
   int stage_area = 0, host_area = 0;
@@ -1475,6 +1482,7 @@ void Load(const Options& o) {
   const Hparams& h = g_hp;
   g_info.layers = h.n_layer;
   g_info.vocab = h.n_vocab;
+  g_info.n_embd = h.n_embd;
   g_info.eos = h.eos;
   g_info.context = g_ctx;
   g_info.ubatch = g_tmax;
@@ -1540,7 +1548,12 @@ void* Rows(Session* s, int layer, int part) {
   return t->data;
 }
 
-std::vector<float> Forward(Session* s, std::span<const std::int32_t> tokens, int p0) {
+::ggml_backend* Backend() {
+  if (!g_loaded) die("the engine is not loaded");
+  return g_be;
+}
+
+std::vector<float> Forward(Session* s, std::span<const std::int32_t> tokens, int p0, std::span<const InputRows> rows) {
   if (!g_loaded || !s) die("the engine is not loaded");
   if (tokens.empty() || (int)tokens.size() > g_tmax || p0 < 0 || p0 + (int)tokens.size() > g_ctx)
     die("forward outside the session's context or the prefill batch");
@@ -1554,7 +1567,7 @@ std::vector<float> Forward(Session* s, std::span<const std::int32_t> tokens, int
   // MM31_STATS: every 50 single-token calls, where decode time went (engine sections, admission waits, and the
   // gap between calls, which is the host's time)
   static const bool stats = getenv("MM31_STATS") != nullptr;
-  if (!stats || tokens.size() != 1) return forward(std::vector<int32_t>(tokens.begin(), tokens.end()), p0);
+  if (!stats || tokens.size() != 1) return forward(std::vector<int32_t>(tokens.begin(), tokens.end()), p0, rows);
   static int n = 0;
   static double last_end = 0, wall = 0, gap = 0, a0, c0, cpu0, adm0, exp0, gr0;
   static uint64_t uses0, hits0;
@@ -1565,7 +1578,7 @@ std::vector<float> Forward(Session* s, std::span<const std::int32_t> tokens, int
   }
   const double t0 = now_s();
   if (n > 0) gap += t0 - last_end;
-  auto out = forward(std::vector<int32_t>(tokens.begin(), tokens.end()), p0);
+  auto out = forward(std::vector<int32_t>(tokens.begin(), tokens.end()), p0, rows);
   last_end = now_s();
   wall += last_end - t0;
   if (++n == 50) {

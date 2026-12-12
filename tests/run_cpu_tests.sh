@@ -12,7 +12,7 @@ GG=$(find "$B" -name libggml-base.a | head -1)
 W=$(mktemp -d)
 FLAGS="-std=c++20 -O2 -include $SDK/support/libstdcxx_noinline.hpp -I$E/src -I$T -I$E/third_party/llama.cpp \
   -I$E/third_party/ggml/include -I$SDK/include -I$SDK/public-include -I$B/generated"
-SRC="$E/src/tokenizer.cpp $E/src/chat_template.cpp $E/src/config.cpp $E/third_party/llama.cpp/unicode.cpp \
+SRC="$E/src/tokenizer.cpp $E/src/chat_template.cpp $E/src/config.cpp $E/src/vision.cpp $E/third_party/llama.cpp/unicode.cpp \
   $E/third_party/llama.cpp/unicode-data.cpp"
 $CXX $FLAGS -o $W/conformance $T/conformance.cpp $SRC $GG -fopenmp -lpthread
 $W/conformance "$MODEL" "$T"

@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+struct ggml_backend;
+
 // The MiniMax-M3.1 engine: ggml (HIP) graphs, an own expert cache (device
 // slots for decode, a prefetched staging area for prefill, hybrid CPU experts
 // for decode misses) and MiniMax Sparse Attention over the union of the
@@ -23,6 +25,7 @@ struct Options {
 
 struct Info {
   int layers{0};
+  int n_embd{0};  // model width (input rows)
   int vocab{0};
   int eos{0};
   int context{0};
@@ -51,9 +54,22 @@ void DestroySession(Session* session);
 // position p, `GetInfo().row_bytes[part]` bytes.
 [[nodiscard]] void* Rows(Session* session, int layer, int part);
 
+// Input rows that replace the token embeddings of `count` consecutive tokens
+// of a Forward call, starting at index `first` of its tokens: `count` rows of
+// the model width, F32 (image embeddings).
+struct InputRows {
+  int first{0};
+  int count{0};
+  const float* rows{nullptr};
+};
+
 // Evaluates `tokens` at positions p0.. in `session` and returns the logits of
 // the last token. Positions before p0 must hold earlier rows.
 std::vector<float> Forward(Session* session, std::span<const std::int32_t> tokens,
-                           int p0);
+                           int p0, std::span<const InputRows> rows = {});
+
+// The engine's GPU backend (a ggml_backend_t), for the vision encoder; callers
+// serialize its use with Forward.
+[[nodiscard]] ::ggml_backend* Backend();
 
 }  // namespace gufo::models::minimax_m31::engine

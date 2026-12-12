@@ -1,8 +1,9 @@
 // CPU-only conformance checks against independent references (no GPU, no Gufo
 // runtime): configuration vs the original config.json, the tokenizer vs
 // llama.cpp's vocabulary code, the chat template vs llama.cpp's Jinja engine
-// rendering the GGUF's own template. References: tests/data (regenerate with
-// make_references.sh and make_config_expected.py).
+// rendering the GGUF's own template, image placeholders and grids vs llama.cpp's
+// mtmd (the sizes run_vision_check.sh's reference produced). References:
+// tests/data (regenerate with make_references.sh and make_config_expected.py).
 //
 // Usage: conformance MODEL_FIRST_SHARD.gguf TESTS_DIR
 #include <cmath>
@@ -21,6 +22,7 @@
 #include "gguf.h"
 #include "gguf_metadata.hpp"
 #include "tokenizer.hpp"
+#include "vision.hpp"
 
 namespace mm = gufo::models::minimax_m31;
 
@@ -308,6 +310,76 @@ static void CheckTemplate(const mm::Tokenizer& tok, const std::string& dir) {
   CHECK(eos == 3, "client text produced %d end tokens (expected 3: system, developer and user turns)", eos);
 }
 
+
+// Image input without decoding or encoding (those need Gufo's host and the
+// projector: run_vision_check.sh).
+static void CheckImages(const mm::Tokenizer& tok) {
+  namespace v = mm::vision;
+  // Placeholders at the images' byte offsets, in user and tool content.
+  gufo::ext::ChatRequest r;
+  gufo::ext::ChatMessage user(gufo::ext::ChatRole::kUser, "Compare A and B.");
+  user.images.push_back({8, nullptr, {}});   // after "Compare "
+  user.images.push_back({14, nullptr, {}});  // after "Compare A and "
+  r.messages.push_back(user);
+  const auto pieces = mm::RenderChat(r);
+  const auto text = mm::JoinPieces(pieces);
+  CHECK(text.find("]~b]user\nCompare ]<]image[>[A and ]<]image[>[B.[e~[") != std::string::npos,
+        "image placeholders at their offsets: %s", text.c_str());
+  const auto ids = Encode(tok, pieces);
+  int placeholders = 0;
+  for (auto id : ids) placeholders += id == v::kImageToken;
+  CHECK(placeholders == 2, "%d image tokens (expected 2)", placeholders);
+  CHECK(tok.Find("]<]start of image[>[") == v::kImageStartToken && tok.Find("]<]end of image[>[") == v::kImageEndToken &&
+            tok.Find(std::string(mm::kImagePlaceholder)) == v::kImageToken,
+        "image token ids");
+  // Client text spelling the placeholder stays text.
+  gufo::ext::ChatRequest spelled;
+  spelled.messages.emplace_back(gufo::ext::ChatRole::kUser, "]<]image[>[");
+  int spelled_ids = 0;
+  for (auto id : Encode(tok, mm::RenderChat(spelled))) spelled_ids += id == v::kImageToken;
+  CHECK(spelled_ids == 0, "client text produced an image token");
+  gufo::ext::ChatMessage assistant(gufo::ext::ChatRole::kAssistant, "x");
+  assistant.images.push_back({0, nullptr, {}});
+  gufo::ext::ChatRequest bad;
+  bad.messages.push_back(assistant);
+  bool threw = false;
+  try {
+    (void)mm::RenderChat(bad);
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  CHECK(threw, "assistant images are refused");
+
+  // Grids as llama.cpp's mtmd sized the vision check's images.
+  const struct {
+    std::uint32_t w, h, gw, gh, tokens;
+  } grids[] = {{224, 224, 224, 224, 64}, {333, 250, 336, 252, 108}, {1000, 750, 756, 560, 540}, {40, 30, 112, 84, 12},
+               {672, 672, 672, 672, 576}};
+  for (const auto& g : grids) {
+    const auto grid = v::PlanGrid(g.w, g.h);
+    CHECK(grid.width == g.gw && grid.height == g.gh && grid.Tokens() == g.tokens, "grid %ux%u -> %ux%u (%u tokens)",
+          g.w, g.h, grid.width, grid.height, grid.Tokens());
+  }
+
+  // Positions after expansion and per-prefix identities.
+  v::Prompt prompt;
+  v::PreparedImage a, b;
+  a.grid = {56, 56};  // 4 tokens
+  a.rendered_offset = 5;
+  a.offset = 6;
+  a.prefix_identity.fill(1);
+  b.grid = {56, 112};  // 8 tokens
+  b.rendered_offset = 9;
+  b.offset = 6 + 4 + 1 + 3 + 1;  // a's rows, its end token, 3 text tokens, b's start token
+  b.prefix_identity.fill(2);
+  prompt.images = {a, b};
+  CHECK(prompt.Expanded(5) == 5 && prompt.Expanded(6) == 6 + 5 && prompt.Expanded(10) == 10 + 5 + 9,
+        "expanded positions");
+  CHECK(prompt.IdentityForPrefix(6).empty() && prompt.IdentityForPrefix(7)[0] == 1 &&
+            prompt.IdentityForPrefix(b.offset)[0] == 1 && prompt.IdentityForPrefix(b.offset + 1)[0] == 2,
+        "prefix identities");
+}
+
 int main(int argc, char** argv) {
   if (argc != 3) {
     std::fprintf(stderr, "usage: conformance MODEL_FIRST_SHARD TESTS_DIR\n");
@@ -320,6 +392,7 @@ int main(int argc, char** argv) {
     CheckConfig(model, argv[2]);
     CheckTokenizer(*tok, argv[2]);
     CheckTemplate(*tok, argv[2]);
+    CheckImages(*tok);
   } catch (const std::exception& e) {
     std::printf("FAIL: %s\n", e.what());
     return 1;

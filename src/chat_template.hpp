@@ -30,5 +30,7 @@ inline constexpr std::string_view kThinkClose = "</mm:think>";
 // The namespace token MiniMax writes before each tag of its native tool
 // syntax; generated text omits it (see the runner).
 inline constexpr std::string_view kNs = "]<]minimax[>[";
+// One per image in the rendered prompt (control token 200025).
+inline constexpr std::string_view kImagePlaceholder = "]<]image[>[";
 
 }  // namespace gufo::models::minimax_m31

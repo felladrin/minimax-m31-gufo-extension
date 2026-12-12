@@ -78,13 +78,17 @@ if(ENGINE_ENABLE_HIP)
 endif()
 
 # Device side: the engine (ggml graphs, expert cache, sparse attention), the
-# serving runner, the drivers and the provider registration.
+# vision encoder (ggml, on the engine's backend), the serving runner, the
+# drivers and the provider registration.
 gufo_extension_target(
   NAME gufo_minimax_m31_text
   SOURCES
     src/engine.cpp
     src/provider.cpp
     src/runner.cpp
+    src/vision.cpp
+    src/vision_encoder.cpp
+    src/vision_prompt.cpp
   LINK_LIBRARIES
     gufo_minimax_m31
     gufo_ext_runtime
