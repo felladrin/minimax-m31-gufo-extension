@@ -6,7 +6,9 @@ It reads the [unsloth/MiniMax-M3.1-Flash-GGUF](https://huggingface.co/unsloth/Mi
 
 Files with NVFP4 experts load too (`UD-IQ3_S` has them in three layers, each with a per-expert `.scale` tensor), but all the numbers below are from `UD-IQ2_XXS`.
 
-Status: 0.1.0, experimental. Text, images and tool calls.
+Status: 0.1.0, experimental. Text, images and tool calls. Maintainer: [@felladrin](https://github.com/felladrin).
+
+Supported: Linux on Strix Halo (gfx1151), with Gufo 0.41.0 (extension API 0.3.76), where every number below was measured. It also builds and passes its CPU checks on Gufo 0.42.0 (API 0.3.92), but prefill was 2.5 % slower there than on 0.41.0 in the same session, so I serve it on 0.41.0. (Decode speed varies too much between runs of this model to compare the two.)
 
 ## Numbers
 
@@ -112,6 +114,10 @@ What it checks:
 `tests/run_session_fit_check.sh` needs the GPU (run it in the container with the GPU devices, nothing else loaded, under a memory guard): one session must load with its compute buffer allocated at load, and Gufo must refuse 1,000 sessions at load.
 
 `proto/` has the standalone prototype of the engine (`mm31.cpp`, from before it became a Gufo extension) and the scripts I used to compare it with llama.cpp (`ref.py`, `compare.py`). You don't need it to run the extension. To build it, pass `-DLLAMA_CPP_DIR=/path/to/llama.cpp` (it builds that checkout's ggml).
+
+## Releases
+
+- 0.1.0 (2026-12-13): first release.
 
 ## Licenses
 
