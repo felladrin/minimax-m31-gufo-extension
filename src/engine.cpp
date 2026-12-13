@@ -700,7 +700,7 @@ static std::vector<int> g_adm_pending;  // per layer: queued or running copies
 static bool g_adm_stop = false;
 static std::thread g_adm_thread;
 static hipStream_t g_adm_stream;
-static int g_adm_per_layer = 1;
+static int g_adm_per_layer = Options{}.admit_per_layer;  // Load sets it from the caller's Options
 
 static void admit_worker() {
   HIP_OK(hipSetDevice(0));

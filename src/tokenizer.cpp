@@ -4,6 +4,7 @@
 #include <queue>
 #include <stdexcept>
 
+#include "config.hpp"
 #include "unicode.h"
 
 namespace gufo::models::minimax_m31 {
@@ -95,7 +96,7 @@ std::unique_ptr<Tokenizer> Tokenizer::FromVocabulary(
   for (std::size_t i = 0; i < merges.size(); ++i)
     t->ranks_.emplace(merges[i], static_cast<int>(i));
   t->eos_ = eos;
-  if (t->eos_ <= 0 || static_cast<std::size_t>(t->eos_) >= t->tokens_.size())
+  if (eos < 0 || !ValidEos(static_cast<std::uint64_t>(eos), t->tokens_.size()))
     return fail("invalid EOS token");
   return t;
 }

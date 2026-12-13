@@ -82,7 +82,7 @@ std::optional<Config> ReadConfig(const MetadataSource& m, std::string* error) {
     return fail("missing or mismatched token embeddings or output");
   c.n_vocab = static_cast<int>(embd[1]);
   const auto eos = m.u32("tokenizer.ggml.eos_token_id");
-  if (!eos || *eos >= static_cast<std::uint32_t>(c.n_vocab))
+  if (!eos || !ValidEos(*eos, static_cast<std::uint64_t>(c.n_vocab)))
     return fail("missing or invalid EOS token");
   c.eos = static_cast<int>(*eos);
   return c;

@@ -9,6 +9,13 @@
 
 namespace gufo::models::minimax_m31 {
 
+// The probe (ReadConfig) and the tokenizer accept the same end-of-sequence ids:
+// inside the vocabulary and not 0, which a converter writes when it has none
+// (MiniMax-M3.1's is 200020).
+constexpr bool ValidEos(std::uint64_t id, std::uint64_t vocab_size) {
+  return id > 0 && id < vocab_size;
+}
+
 // GGUF metadata and tensor lookups, so the probe (Gufo's GGUF reader), the
 // engine (ggml's) and CPU tests read the configuration the same way.
 struct MetadataSource {

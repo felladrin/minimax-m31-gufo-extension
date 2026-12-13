@@ -238,7 +238,12 @@ public:
           *std::ranges::find(positions, d.id, &cache::ComponentPosition::id));
     }
     const auto n = ordered.front().valid_rows;
-    if (!n || n >= context_ || ordered != PositionsAt(n))
+    // A frontier at the context end leaves no row to decode, so it is refused
+    // like deepseek41flash's adapter does; the host then invalidates the slot
+    // and prefills instead (Gufo src/runtime/cache/streaming.cpp).
+    if (n >= context_)
+      throw std::invalid_argument("MiniMax restore frontier at the context end");
+    if (!n || ordered != PositionsAt(n))
       throw std::invalid_argument("inconsistent MiniMax component frontiers");
     // Guard every replaced range while the old rows are still readable.
     state.guard.BeforeOverwrite(kRowsId, 0, context_);
@@ -631,6 +636,10 @@ public:
     return {kThinkOpen, kThinkClose, {kThinkClose}};
   }
 
+  // Raw prompts map control-token spellings to their tokens, as the chat
+  // template's render does, llama-server's /completion does and Gufo's
+  // deepseek41flash, inkling2 and loom runners do. TokenizeControl keeps the
+  // SDK default (this), which gives the reasoning tags one token each.
   std::vector<ext::TextRunnerToken> Tokenize(
       std::string_view text) const override {
     return Convert(tokenizer_->EncodeWithSpecial(text));

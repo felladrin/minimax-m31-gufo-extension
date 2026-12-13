@@ -18,9 +18,14 @@
 #include "cases.hpp"
 #include "chat_template.hpp"
 #include "config.hpp"
+#include "engine.hpp"
 #include "ggml.h"
 #include "gguf.h"
 #include "gguf_metadata.hpp"
+#include "text_contract.hpp"
+
+#include <gufo/ext/gguf_reader.hpp>
+#include <optional>
 #include "tokenizer.hpp"
 #include "vision.hpp"
 
@@ -31,6 +36,12 @@ namespace mm = gufo::models::minimax_m31;
 namespace gufo::json {
 Value parse(std::string_view) { throw std::runtime_error("json::parse is not linked in this test"); }
 }  // namespace gufo::json
+// text_contract.cpp's sampling probe reads GGUF metadata through Gufo's reader,
+// which the host provides; CheckOptions never calls it.
+namespace gufo::core {
+std::optional<std::uint32_t> GgufReader::GetMetadataUint32(std::string_view) const noexcept { return std::nullopt; }
+std::optional<float> GgufReader::GetMetadataFloat32(std::string_view) const noexcept { return std::nullopt; }
+}  // namespace gufo::core
 
 static int g_failures = 0, g_checks = 0;
 #define CHECK(cond, ...)                         \
@@ -196,6 +207,11 @@ static void CheckConfig(const Model& model, const std::string& dir) {
     return k == "minimax-m3.attention.indexer.top_k" ? std::nullopt : source.u32(k);
   };
   refused(missing, "missing indexer top_k");
+  auto eos_zero = source;
+  eos_zero.u32 = [&](std::string_view k) {
+    return k == "tokenizer.ggml.eos_token_id" ? std::optional<std::uint32_t>(0) : source.u32(k);
+  };
+  refused(eos_zero, "EOS token id 0");
 }
 
 static void CheckTokenizer(const mm::Tokenizer& tok, const std::string& dir) {
@@ -218,6 +234,12 @@ static void CheckTokenizer(const mm::Tokenizer& tok, const std::string& dir) {
   // Client text never becomes special tokens; template framing does.
   CHECK(tok.Encode("[e~[").size() > 1, "special spelling in plain text became a token");
   CHECK(tok.EncodeWithSpecial("[e~[") == std::vector<std::int32_t>{tok.Eos()}, "framing special token");
+  // Raw prompts (Tokenize) map control spellings to their tokens, and the
+  // reasoning budget needs each reasoning tag to be one token (TokenizeControl).
+  CHECK(tok.EncodeWithSpecial(mm::kThinkOpen) == std::vector<std::int32_t>{200059} &&
+            tok.EncodeWithSpecial(mm::kThinkClose) == std::vector<std::int32_t>{200060},
+        "reasoning tags are not single tokens");
+  CHECK(tok.Encode(mm::kThinkOpen).size() > 1, "a reasoning tag in client text became a token");
   CHECK(tok.Find("]<]minimax[>[") == 200058 && tok.Find("<mm:think>") == 200059 && tok.Find("</mm:think>") == 200060,
         "special token ids");
 }
@@ -398,6 +420,32 @@ static void CheckImages(const mm::Tokenizer& tok) {
   CHECK(rejects(0, std::size_t{1} << 62, 32768), "a huge image count does not overflow the check");
 }
 
+// --expert-cache-gib and --prefill-ubatch (text_contract.cpp): the accepted
+// ranges, and an explicit error outside them.
+static void CheckOptions() {
+  const auto apply = [](mm::engine::Options& o, const char* name, gufo::ext::OptionValue v) {
+    gufo::ext::ParsedOptions given;
+    given.emplace(name, std::move(v));
+    try {
+      mm::ApplyProviderOptions(given, o);
+      return true;
+    } catch (const std::invalid_argument&) {
+      return false;
+    }
+  };
+  mm::engine::Options o;
+  mm::ApplyProviderOptions({}, o);
+  CHECK(o.expert_cache_gib == 40 && o.ubatch == 16384, "options without values changed the defaults");
+  for (double gib : {0.0, 12.5, 120.0})
+    CHECK(apply(o, "--expert-cache-gib", gib) && o.expert_cache_gib == gib, "--expert-cache-gib %g refused", gib);
+  for (double gib : {-1.0, 120.5, double(NAN), double(INFINITY)})
+    CHECK(!apply(o, "--expert-cache-gib", gib), "--expert-cache-gib %g accepted", gib);
+  for (std::int64_t u : {std::int64_t{1}, std::int64_t{32768}})
+    CHECK(apply(o, "--prefill-ubatch", u) && o.ubatch == u, "--prefill-ubatch %lld refused", (long long)u);
+  for (std::int64_t u : {std::int64_t{0}, std::int64_t{-5}, std::int64_t{32769}})
+    CHECK(!apply(o, "--prefill-ubatch", u), "--prefill-ubatch %lld accepted", (long long)u);
+}
+
 int main(int argc, char** argv) {
   if (argc != 3) {
     std::fprintf(stderr, "usage: conformance MODEL_FIRST_SHARD TESTS_DIR\n");
@@ -411,6 +459,7 @@ int main(int argc, char** argv) {
     CheckTokenizer(*tok, argv[2]);
     CheckTemplate(*tok, argv[2]);
     CheckImages(*tok);
+    CheckOptions();
   } catch (const std::exception& e) {
     std::printf("FAIL: %s\n", e.what());
     return 1;

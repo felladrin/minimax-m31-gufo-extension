@@ -63,13 +63,19 @@ int main(int argc, char** argv) {
   for (int a = 2; a < argc; ++a) {
     std::vector<std::int32_t> ref;
     std::ifstream f(argv[a]);
+    if (!f) {
+      printf("%s: cannot read\n", argv[a]);
+      ++failures;
+      continue;
+    }
     for (std::int32_t v; f >> v;) ref.push_back(v);
     std::string text;
     for (auto id : ref) text += tok->Piece(id);
     const std::string open = "]~b]user\n", close = "[e~[\n]~b]ai\n";
     const auto b = text.find(open), e = text.rfind(close);
     if (b == std::string::npos || e == std::string::npos || e + close.size() != text.size()) {
-      printf("%s: not a single-user-message prompt, skipped\n", argv[a]);
+      printf("%s: not a single-user-message prompt\n", argv[a]);
+      ++failures;
       continue;
     }
     gufo::ext::ChatRequest request;
