@@ -828,9 +828,7 @@ static void build_A(G& g, int l, const Step& s, ggml_tensor* x, ggml_tensor* pos
   // block maxima of the indexer scores, in chunks of queries to bound the score buffer
   ggml_tensor* bs = nullptr;
   const int chunk = 2048;
-  const bool skip_scores = getenv("MM31_PROF_NOSCORE") != nullptr;  // timing experiment only
-  if (skip_scores) bs = ggml_scale(c, ggml_fill(c, ggml_new_tensor_3d(c, GGML_TYPE_F32, nblk, h.idx_heads, T), 0.0f), 1.0f);
-  for (int t0 = 0; t0 < T && !skip_scores; t0 += chunk) {
+  for (int t0 = 0; t0 < T; t0 += chunk) {
     const int tc = std::min(chunk, T - t0);
     ggml_tensor* iqc = ggml_view_2d(c, iq, h.idx_dim, h.idx_heads * tc, iq->nb[1], (size_t)t0 * iq->nb[2]);
     ggml_tensor* sc = ggml_mul_mat(c, ikp, iqc);

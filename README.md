@@ -71,6 +71,16 @@ It adds 1.62 GiB of weights and a 147 MiB compute buffer to GPU memory. An image
 
 With `-c 32768` and the default 40 GiB expert cache, the run above used about 62 GiB of GTT, and the rest of the RAM went to the page cache, which holds the GGUF. So, don't run other large models next to it. A session holds up to 32,768 positions by default (153,600 bytes each, 4.7 GiB). The engine allocates its compute buffer at load, sized for a full prefill pass at the end of the context, and Gufo checks `-j` sessions against the GPU memory left after that; on a unified-memory machine that memory is also the system's RAM, so stay well under the number of sessions it accepts.
 
+## Diagnostics
+
+These environment variables of the server process turn on diagnostics. None of them changes the output.
+
+- `MM31_STATS`: every 50 decoded tokens, log where the time went (attention, experts, experts on the CPU, expert routing, admission waits, the time between calls) and the expert-cache hit rate.
+- `MM31_CPU_THREADS=N`: threads for the experts computed on the CPU (default: half the hardware threads, at least 4).
+- `MM31_NO_MERGE`: decode with separate attention and router graphs instead of one merged graph, for comparisons.
+- `MM31_DEBUG`: log each layer's steps.
+- `MM31_SUMS`: log the sum of every named intermediate tensor, to compare with llama.cpp's; `MM31_VALS` adds the first and last values of the first rows. Slow.
+
 ## How it works
 
 - Engine (`src/engine.cpp`): ggml (HIP) graphs per layer. Dense weights stay in GPU memory; routed experts (16.2 MiB each in `UD-IQ2_XXS`) stream from the memory-mapped GGUF through a per-layer cache in GPU memory. Prefill steps of 100 tokens or more stage the routed experts of a layer while 8 reader threads prefetch the next layer's uncached experts; shorter steps read only the experts they miss. Decode runs the cached experts on the GPU and the missed ones on the CPU at the same time, then adds the missed ones to the cache.
