@@ -86,6 +86,8 @@ podman run --rm -v "$PWD":/ext:ro -v /path/to/model:/model:ro ghcr.io/gufo-org/t
   '/ext/tests/build_sdk.sh /tmp/build && /ext/tests/run_cpu_tests.sh /model/MiniMax-M3.1-Flash-UD-IQ2_XXS-00001-of-00004.gguf /tmp/build'
 ```
 
+An optional third argument is a folder with `short.tokens`, `mid.tokens` and `long.tokens`: longer prompts as llama.cpp templates and tokenizes them, which `proto/ref.py` writes. With it, the checks also compare our template and tokenizer on those prompts.
+
 What it checks:
 
 - Configuration: the 23 hyperparameters in the GGUF equal the original `config.json` (MiniMaxAI/MiniMax-M3.1-Flash at `ce7f4df8`), and the probe refuses other architectures, partial indexers and other routing.

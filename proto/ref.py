@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 """Reference tokens and log-probabilities from a llama.cpp server for the prefill_bench prompt.
 
-Usage: ref.py BASE_URL CHARS OUT_PREFIX [N_PREDICT]
-Writes OUT_PREFIX.tokens (the chat-templated prompt's token ids) and OUT_PREFIX.ref.json
-(greedy tokens with the top-5 log-probabilities, from llama.cpp's /completion on those ids).
+Usage: ref.py BASE_URL CHARS OUT_PREFIX TEXT_FILE...   (N_PREDICT, default 16: reference steps)
+The prompt asks about the first CHARS characters of the TEXT_FILEs (source code).
+Writes OUT_PREFIX.tokens (the chat-templated prompt's token ids, as llama.cpp tokenizes it; the CPU
+tests' tokenizer_check reads these from VAL_DIR) and OUT_PREFIX.ref.json (greedy tokens with the top-5
+log-probabilities, from llama.cpp's /completion on those ids).
 """
-import glob
 import json
 import os
 import sys
 import urllib.request
 
-base, chars, out = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-n_predict = int(sys.argv[4]) if len(sys.argv) > 4 else 16
+if len(sys.argv) < 5:
+    raise SystemExit(__doc__)
+base, chars, out, files = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4:]
+n_predict = int(os.environ.get("N_PREDICT", "16"))
 text = ""
-for f in sorted(glob.glob(os.path.expanduser("~/big-moe-eval/ds4/*.c"))):
+for f in files:
     text += open(f, errors="replace").read()
     if len(text) >= chars:
         break
