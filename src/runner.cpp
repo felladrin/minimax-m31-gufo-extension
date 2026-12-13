@@ -606,10 +606,13 @@ public:
         vision_ ? vision_->WeightBytes() + vision_->ComputeBytes() : 0;
     return {
         .resident_weights_bytes = info.resident_bytes + info.expert_cache_bytes +
-                                  info.staging_bytes + vision_bytes,
+                                  info.staging_bytes + info.compute_bytes + vision_bytes,
         .state_capacity_bytes = capacity,
         .per_request_state_bytes = info.session_bytes,
-        .temporary_scratch_bytes = std::nullopt,
+        // The engine allocates its compute buffer at its peak during load and every session shares it, so
+        // nothing more per session; set, so Gufo checks --sessions x per_request_state_bytes against the free
+        // memory (unset skips that check).
+        .temporary_scratch_bytes = 0,
         .retained_snapshot_capacity_bytes =
             std::min(ext::HostSnapshotBudgetBytes(), kRamCacheCapBytes),
         .retained_snapshot_ceiling_bytes = ext::HostSnapshotCeilingBytes(),

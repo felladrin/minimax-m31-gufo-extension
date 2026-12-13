@@ -69,7 +69,7 @@ It adds 1.62 GiB of weights and a 147 MiB compute buffer to GPU memory. An image
 
 ### Memory
 
-With `-c 32768` and the default 40 GiB expert cache, the run above used about 62 GiB of GTT, and the rest of the RAM went to the page cache, which holds the GGUF. So, don't run other large models next to it. A session holds up to 32,768 positions by default (153,600 bytes each, 4.7 GiB).
+With `-c 32768` and the default 40 GiB expert cache, the run above used about 62 GiB of GTT, and the rest of the RAM went to the page cache, which holds the GGUF. So, don't run other large models next to it. A session holds up to 32,768 positions by default (153,600 bytes each, 4.7 GiB). The engine allocates its compute buffer at load, sized for a full prefill pass at the end of the context, and Gufo checks `-j` sessions against the GPU memory left after that; on a unified-memory machine that memory is also the system's RAM, so stay well under the number of sessions it accepts.
 
 ## How it works
 
@@ -98,6 +98,8 @@ What it checks:
 `tests/make_references.sh` regenerates the tokenizer and chat template references from a CPU-only llama.cpp build, and `tests/make_config_expected.py` regenerates `tests/data/hf-config-expected.txt` from the original `config.json`.
 
 `tests/run_vision_check.sh` compares the vision encoder (on the CPU) with llama.cpp's `mtmd` on four synthetic images. Linked against llama.cpp's own ggml, the rows are identical; on the vendored ggml (different BF16 kernels), the lowest row cosine similarity is 0.9988.
+
+`tests/run_session_fit_check.sh` needs the GPU (run it in the container with the GPU devices, nothing else loaded, under a memory guard): one session must load with its compute buffer allocated at load, and Gufo must refuse 1,000 sessions at load.
 
 `proto/` has the standalone prototype of the engine (`mm31.cpp`, from before it became a Gufo extension) and the scripts I used to compare it with llama.cpp (`ref.py`, `compare.py`). You don't need it to run the extension. To build it, pass `-DLLAMA_CPP_DIR=/path/to/llama.cpp` (it builds that checkout's ggml).
 

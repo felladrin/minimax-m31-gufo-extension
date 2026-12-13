@@ -36,6 +36,7 @@ struct Info {
   std::size_t expert_cache_bytes{0};  // device slots
   std::size_t staging_bytes{0};       // device staging + pinned host areas
   std::size_t session_bytes{0};       // one session's rows
+  std::size_t compute_bytes{0};       // the graph compute buffer, allocated at load at its peak
 };
 
 // Per-session state: the key, value and indexer-key rows of every layer.

@@ -1476,6 +1476,71 @@ struct Session {
 static bool g_loaded = false;
 static Info g_info;
 
+// The compute buffer only grows (ggml-alloc keeps it at the largest graph so far). Allocate its peak at load, so the
+// free memory Gufo checks --sessions against (ResourceClaim) already excludes it: the graphs of a full prefill pass
+// that ends at the context end (the most key rows), for the first dense and the first MoE layer, reserved without
+// computing. The block selections are synthetic and as spread as they can be (each token of a tile picks other
+// blocks), so the unions are the largest; a chunk's gathered keys, values and mask stay under g_chunk_limit
+// whatever the unions, so this bounds what real selections need.
+static void reserve_compute() {
+  const Hparams& h = g_hp;
+  Session* sess = CreateSession();
+  for (int l = 0; l < h.n_layer; ++l) {
+    g_layers[l].kc = sess->kc[l];
+    g_layers[l].vc = sess->vc[l];
+    g_layers[l].ic = sess->ic[l];
+  }
+  const auto reserve = [](G& g) {
+    if (!ggml_gallocr_reserve(g_alloc, g.gf)) die("cannot allocate the compute buffer");
+  };
+  Step s;
+  s.T = std::min(g_tmax, g_ctx);
+  s.p0 = g_ctx - s.T;
+  for (int t = 0; t < s.T; ++t) s.pos.push_back(s.p0 + t);
+  const int T = s.T, Hd = h.n_head_kv, blk = h.idx_blk;
+  std::vector<int> layers;
+  if (h.n_dense_lead > 0) layers.push_back(0);
+  if (h.n_dense_lead < h.n_layer) layers.push_back(h.n_dense_lead);
+  try {
+    for (const int l : layers) {
+      int K = 0;
+      {
+        G g;
+        std::vector<ggml_tensor*> parts;
+        build_A(g, l, s, cols(g.c, g_x, T), g.in(GGML_TYPE_I32, {T}, s.pos), K, parts);
+        reserve(g);
+      }
+      std::vector<int32_t> idx((size_t)T * Hd * K);
+      for (int t = 0; t < T; ++t) {
+        const int own = s.pos[t] / blk, i = s.pos[t] % blk;
+        for (int hd = 0; hd < Hd; ++hd)
+          for (int k = 0; k < K; ++k)
+            idx[((size_t)t * Hd + hd) * K + k] = own > 0 ? (i * K + k) % own : 0;
+      }
+      const Union u = make_union(s, idx, K);
+      {
+        G g;
+        build_B(g, l, s, cols(g.c, g_x, T), idx, K, u);
+        reserve(g);
+      }
+      if (!g_layers[l].moe) continue;
+      const bool sweep = T >= g_sweep;
+      ggml_tensor* exps[3];
+      for (int p = 0; p < 3; ++p) exps[p] = sweep ? g_ex[l].stage[0][p] : g_ex[l].slot[p];
+      std::vector<int32_t> ids((size_t)T * h.n_expert_used);
+      const int rows = sweep ? h.n_expert : g_slots;
+      for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t)(i % rows);
+      G g;
+      build_C(g, l, T, exps, ids);
+      reserve(g);
+    }
+  } catch (...) {
+    DestroySession(sess);
+    throw;
+  }
+  DestroySession(sess);
+}
+
 static size_t session_bytes() {
   const Hparams& h = g_hp;
   return (size_t)h.n_layer * g_ctx * ((size_t)h.head_dim * h.n_head_kv * 2 * 2 + (size_t)h.idx_dim * 4);
@@ -1511,7 +1576,10 @@ void Load(const Options& o) {
   g_info.staging_bytes = g_staging_bytes;
   g_info.session_bytes = session_bytes();
   g_loaded = true;
-  fprintf(stderr, "minimax-m31: loaded in %.1f s\n", now_s() - t);
+  reserve_compute();
+  g_info.compute_bytes = ggml_gallocr_get_buffer_size(g_alloc, 0);
+  fprintf(stderr, "minimax-m31: loaded in %.1f s (compute buffer %.2f GiB)\n", now_s() - t,
+          g_info.compute_bytes / 1073741824.0);
 }
 
 const Info& GetInfo() { return g_info; }
