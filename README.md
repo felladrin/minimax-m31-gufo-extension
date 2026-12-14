@@ -33,7 +33,7 @@ With images (one image and "Describe this image in one sentence."), 3 of 4 test 
 
 ```sh
 gufo extension install /path/to/minimax-m31-gufo-extension --yes
-gufo serve llm --model /path/to/MiniMax-M3.1-Flash-UD-IQ2_XXS-00001-of-00004.gguf -c 32768 -j 1
+gufo serve llm --model /path/to/MiniMax-M3.1-Flash-UD-IQ2_XXS-00001-of-00004.gguf -c 65536 -j 1
 ```
 
 The build vendors ggml and compiles for several minutes (`CMAKE_BUILD_PARALLEL_LEVEL` limits the build jobs). It builds the CPU kernels for the CPU of the machine that runs the install, so install it on the machine that will serve it.
@@ -64,7 +64,7 @@ The container also needs `--ulimit memlock=-1:-1`.
 Pass unsloth's vision projector to accept images:
 
 ```sh
-gufo serve llm --model /path/to/MiniMax-M3.1-Flash-UD-IQ2_XXS-00001-of-00004.gguf --mmproj /path/to/mmproj-BF16.gguf -c 32768 -j 1
+gufo serve llm --model /path/to/MiniMax-M3.1-Flash-UD-IQ2_XXS-00001-of-00004.gguf --mmproj /path/to/mmproj-BF16.gguf -c 65536 -j 1
 ```
 
 It adds 1.62 GiB of weights and a 147 MiB compute buffer to GPU memory. An image is resized (aspect kept, sides in multiples of 28 pixels) to 8 to 576 tokens (672 x 672 pixels at most), or to at most 324 tokens with `"detail": "low"`.
@@ -75,20 +75,23 @@ With `-c 32768` and the default 40 GiB expert cache, the run above used about 62
 
 ### Expert cache and context
 
-A bigger expert cache gives more hits, but on unified memory it also shrinks the page cache that holds the GGUF, and the context's rows and compute buffer take the same GPU memory. I measured these with Gufo 0.41.0, `--mmproj` and `-j 1`, at temperature 0: a 25,773-token prompt with 200 tokens out, and a 315-token prompt with 128 out (the short decode):
+A bigger expert cache gives more hits, but on unified memory it also shrinks the page cache that holds the GGUF, and the context's rows and compute buffer take the same GPU memory. I measured these with Gufo 0.41.0, `--mmproj` and `-j 1`, at temperature 0: a 25,773-token prompt with 200 tokens out, and a 315-token prompt with 128 out (the short decode). The rows come from two test sessions (A, then B later the same day), and speeds moved between them, so compare rows within a session:
 
-| `--expert-cache-gib` | `-c` | Runs | Peak GTT | Prefill (tok/s) | Decode after the long prompt (tok/s) | Short decode (tok/s) | Cache hits |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 40 (default) | 32,768 | 4 | 65,953 MiB | 160.9 | 5.53 | 7.95 | 75.6 % |
-| 50 | 32,768 | 2 | 76,205 MiB | 161.8 | 5.87 | 8.29 | 82.4 % |
-| 60 | 32,768 | 2 | 86,459 MiB | 165.7 | 6.14 | 8.68 | 87.3 % |
-| 36 | 131,072 | 2 | 77,772 MiB | 164.6 | 3.54 | 5.17 | 60.2 % |
+| Session | `--expert-cache-gib` | `-c` | Runs | Peak GTT | Prefill (tok/s) | Decode after the long prompt (tok/s) | Short decode (tok/s) | Cache hits |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| A | 40 (default) | 32,768 | 4 | 65,953 MiB | 160.9 | 5.53 | 7.95 | 75.6 % |
+| A | 50 | 32,768 | 2 | 76,205 MiB | 161.8 | 5.87 | 8.29 | 82.4 % |
+| A | 60 | 32,768 | 2 | 86,459 MiB | 165.7 | 6.14 | 8.68 | 87.3 % |
+| B | 40 (default) | 32,768 | 2 | 65,958 MiB | 173.1 | 5.20 | 6.52 | 64.0 % |
+| B | 50 | 65,536 | 2 | 81,256 MiB | 157.1 | 4.68 | 6.14 | 72.3 % |
+| B | 36 | 131,072 | 2 | 77,772 MiB | 164.6 | 3.54 | 5.17 | 60.2 % |
 
-- The cache barely changes prefill: a long prompt reads every expert of a layer anyway. Decode gains about 11 % from 40 to 60 GiB.
-- The 128K row needs the cache cut to 36 GiB to stay under 78 GiB of GTT (the compute buffer grows from 3.57 to 4.69 GiB, and the session rows from 4.7 to 18.8 GiB). Against a 40 GiB, 32K control in the same session, decode after the long prompt dropped 32 % and short decode 21 %. A 112,573-token prompt took 18.8 minutes (99.80 tok/s prefill, then 3.51 tok/s decode).
+- At 32K, the cache barely changes prefill (a long prompt reads every expert of a layer anyway), and decode gains about 11 % from 40 to 60 GiB.
+- At 64K, a 50 GiB cache was slower than the 40 GiB, 32K control of the same session (decode -10 % after the long prompt), even with more hits, and it peaks at 81 GiB. A 58,804-token prompt ran at 132.87 tok/s prefill, then 4.48 tok/s decode.
+- 128K needs the cache cut to 36 GiB to stay under 78 GiB of GTT (the compute buffer grows from 3.57 to 4.69 GiB, and the session rows from 4.7 to 18.8 GiB). Decode drops by about a third (-32 % after the long prompt, -21 % short), and a 112,573-token prompt took 18.8 minutes (99.80 tok/s prefill, then 3.51 tok/s decode).
 - On this machine, the GPU driver failed twice at 78 to 84 GiB of GTT under memory pressure (once with llama.cpp streaming this model), and the trigger isn't known. So I keep streamed loads under about 78 GiB.
 
-On 128 GB, I serve it with the defaults (`-c 32768`, 40 GiB cache). For long prompts, `-c 131072 --expert-cache-gib 36` fits, but decode drops by about a third.
+On 128 GB, I serve it with `-c 65536` and the default 40 GiB cache. I didn't run the long-prompt protocol at that point: its peak was 69,938 MiB in a smoke test with an image, and the extra 32K of context only adds session rows (4.7 GiB) and 0.18 GiB of compute buffer. For long prompts, `-c 131072 --expert-cache-gib 36` fits, at the decode cost above.
 
 ## Diagnostics
 
