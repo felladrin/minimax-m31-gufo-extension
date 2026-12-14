@@ -73,6 +73,23 @@ It adds 1.62 GiB of weights and a 147 MiB compute buffer to GPU memory. An image
 
 With `-c 32768` and the default 40 GiB expert cache, the run above used about 62 GiB of GTT, and the rest of the RAM went to the page cache, which holds the GGUF. So, don't run other large models next to it. A session holds up to 32,768 positions by default (153,600 bytes each, 4.7 GiB). The engine allocates its compute buffer at load, sized for a full prefill pass at the end of the context, and Gufo checks `-j` sessions against the GPU memory left after that; on a unified-memory machine that memory is also the system's RAM, so stay well under the number of sessions it accepts.
 
+### Expert cache and context
+
+A bigger expert cache gives more hits, but on unified memory it also shrinks the page cache that holds the GGUF, and the context's rows and compute buffer take the same GPU memory. I measured these with Gufo 0.41.0, `--mmproj` and `-j 1`, at temperature 0: a 25,773-token prompt with 200 tokens out, and a 315-token prompt with 128 out (the short decode):
+
+| `--expert-cache-gib` | `-c` | Runs | Peak GTT | Prefill (tok/s) | Decode after the long prompt (tok/s) | Short decode (tok/s) | Cache hits |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 40 (default) | 32,768 | 4 | 65,953 MiB | 160.9 | 5.53 | 7.95 | 75.6 % |
+| 50 | 32,768 | 2 | 76,205 MiB | 161.8 | 5.87 | 8.29 | 82.4 % |
+| 60 | 32,768 | 2 | 86,459 MiB | 165.7 | 6.14 | 8.68 | 87.3 % |
+| 36 | 131,072 | 2 | 77,772 MiB | 164.6 | 3.54 | 5.17 | 60.2 % |
+
+- The cache barely changes prefill: a long prompt reads every expert of a layer anyway. Decode gains about 11 % from 40 to 60 GiB.
+- The 128K row needs the cache cut to 36 GiB to stay under 78 GiB of GTT (the compute buffer grows from 3.57 to 4.69 GiB, and the session rows from 4.7 to 18.8 GiB). Against a 40 GiB, 32K control in the same session, decode after the long prompt dropped 32 % and short decode 21 %. A 112,573-token prompt took 18.8 minutes (99.80 tok/s prefill, then 3.51 tok/s decode).
+- On this machine, the GPU driver failed twice at 78 to 84 GiB of GTT under memory pressure (once with llama.cpp streaming this model), and the trigger isn't known. So I keep streamed loads under about 78 GiB.
+
+On 128 GB, I serve it with the defaults (`-c 32768`, 40 GiB cache). For long prompts, `-c 131072 --expert-cache-gib 36` fits, but decode drops by about a third.
+
 ## Diagnostics
 
 These environment variables of the server process turn on diagnostics. None of them changes the output.
