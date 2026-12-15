@@ -23,6 +23,72 @@
       "entry": "minimax_m31_provider_register"
     }
   ],
+  "models": [
+    {
+      "id": "minimax-m31-iq2xxs",
+      "provider": "minimax-m31",
+      "license": "MiniMax Community License",
+      "description": "UD-IQ2_XXS, the quant every number in the README was measured with, plus the BF16 vision projector",
+      "components": [
+        {
+          "role": "weights",
+          "option": "--model",
+          "install": "required",
+          "source": {
+            "hf": "unsloth/MiniMax-M3.1-Flash-GGUF",
+            "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a"
+          },
+          "include": [
+            "UD-IQ2_XXS/*"
+          ]
+        },
+        {
+          "role": "mmproj",
+          "option": "--mmproj",
+          "install": "default",
+          "source": {
+            "hf": "unsloth/MiniMax-M3.1-Flash-GGUF",
+            "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a"
+          },
+          "include": [
+            "mmproj-BF16.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "minimax-m31-iq3s",
+      "provider": "minimax-m31",
+      "license": "MiniMax Community License",
+      "description": "UD-IQ3_S, which loads and answers but carries NVFP4 experts in three layers; not the quant the README measures",
+      "components": [
+        {
+          "role": "weights",
+          "option": "--model",
+          "install": "required",
+          "source": {
+            "hf": "unsloth/MiniMax-M3.1-Flash-GGUF",
+            "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a"
+          },
+          "include": [
+            "UD-IQ3_S/*"
+          ]
+        },
+        {
+          "role": "mmproj",
+          "option": "--mmproj",
+          "install": "default",
+          "source": {
+            "hf": "unsloth/MiniMax-M3.1-Flash-GGUF",
+            "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a"
+          },
+          "include": [
+            "mmproj-BF16.gguf"
+          ]
+        }
+      ]
+    }
+  ],
   "options": [
     {
       "name": "--expert-cache-gib",
