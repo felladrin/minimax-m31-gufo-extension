@@ -1,0 +1,112 @@
+{
+  "schema": 1,
+  "models": {
+    "minimax-m31-iq2xxs": {
+      "weights": {
+        "source": {
+          "hf": "unsloth/MiniMax-M3.1-Flash-GGUF",
+          "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a"
+        },
+        "include": [
+          "UD-IQ2_XXS/*"
+        ],
+        "exclude": [],
+        "files": [
+          {
+            "path": "UD-IQ2_XXS/MiniMax-M3.1-Flash-UD-IQ2_XXS-00001-of-00004.gguf",
+            "size": 8243332,
+            "sha256": "1a8b46c0e135e72dfc38771f2391fee00e6b5450c968ad7c4798950be9f7e65a"
+          },
+          {
+            "path": "UD-IQ2_XXS/MiniMax-M3.1-Flash-UD-IQ2_XXS-00002-of-00004.gguf",
+            "size": 49926404000,
+            "sha256": "c6d04777476984e6b616f3a62c21f63e350ff7883dbbb9630fc04e847e4f04d7"
+          },
+          {
+            "path": "UD-IQ2_XXS/MiniMax-M3.1-Flash-UD-IQ2_XXS-00003-of-00004.gguf",
+            "size": 49118488576,
+            "sha256": "422869dd95af1dca6a91dc2a8d0f11da4e9b12a879cd3922dea241bf8c10b097"
+          },
+          {
+            "path": "UD-IQ2_XXS/MiniMax-M3.1-Flash-UD-IQ2_XXS-00004-of-00004.gguf",
+            "size": 35894753536,
+            "sha256": "bdb64203901f69cb706867e1b8f299169bb95cda0db7970876e9fe7d76f8275a"
+          }
+        ]
+      },
+      "mmproj": {
+        "source": {
+          "hf": "unsloth/MiniMax-M3.1-Flash-GGUF",
+          "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a"
+        },
+        "include": [
+          "mmproj-BF16.gguf"
+        ],
+        "exclude": [],
+        "files": [
+          {
+            "path": "mmproj-BF16.gguf",
+            "size": 1735294720,
+            "sha256": "8aae10398d53fa7a726199877a07f04f3d371274ae4ce7a1a639af3f0d5124ca"
+          }
+        ]
+      }
+    },
+    "minimax-m31-iq3s": {
+      "weights": {
+        "source": {
+          "hf": "unsloth/MiniMax-M3.1-Flash-GGUF",
+          "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a"
+        },
+        "include": [
+          "UD-IQ3_S/*"
+        ],
+        "exclude": [],
+        "files": [
+          {
+            "path": "UD-IQ3_S/MiniMax-M3.1-Flash-UD-IQ3_S-00001-of-00005.gguf",
+            "size": 8243332,
+            "sha256": "42bafae90287a6c2647eb161d9d4d1805ebf02fb66cf4a5af8293168375368f7"
+          },
+          {
+            "path": "UD-IQ3_S/MiniMax-M3.1-Flash-UD-IQ3_S-00002-of-00005.gguf",
+            "size": 49433893696,
+            "sha256": "0964fde2a28a12ff12a147dbb67446a65d69c9d39ec23cfe816e848ac0625284"
+          },
+          {
+            "path": "UD-IQ3_S/MiniMax-M3.1-Flash-UD-IQ3_S-00003-of-00005.gguf",
+            "size": 49769955008,
+            "sha256": "19787167d08f1aa94768b8a325fc50e5974a26f369b22c9149fbf344de9d3138"
+          },
+          {
+            "path": "UD-IQ3_S/MiniMax-M3.1-Flash-UD-IQ3_S-00004-of-00005.gguf",
+            "size": 49769955008,
+            "sha256": "02fb45e443e9ffbc273bdec1bf22abd0c469c710463a335558536e4e3b7c19ff"
+          },
+          {
+            "path": "UD-IQ3_S/MiniMax-M3.1-Flash-UD-IQ3_S-00005-of-00005.gguf",
+            "size": 26468407040,
+            "sha256": "48ea9501ceb00f1594dd12ce0ac4524c6ff5cee796d63411955f5053817fc998"
+          }
+        ]
+      },
+      "mmproj": {
+        "source": {
+          "hf": "unsloth/MiniMax-M3.1-Flash-GGUF",
+          "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a"
+        },
+        "include": [
+          "mmproj-BF16.gguf"
+        ],
+        "exclude": [],
+        "files": [
+          {
+            "path": "mmproj-BF16.gguf",
+            "size": 1735294720,
+            "sha256": "8aae10398d53fa7a726199877a07f04f3d371274ae4ce7a1a639af3f0d5124ca"
+          }
+        ]
+      }
+    }
+  }
+}

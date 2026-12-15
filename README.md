@@ -6,7 +6,7 @@ It reads the [unsloth/MiniMax-M3.1-Flash-GGUF](https://huggingface.co/unsloth/Mi
 
 Files with NVFP4 experts load too (`UD-IQ3_S` has them in three layers, each with a per-expert `.scale` tensor), but all the numbers below are from `UD-IQ2_XXS`.
 
-Status: 0.1.0, experimental. Text, images and tool calls. Maintainer: [@felladrin](https://github.com/felladrin).
+Status: 0.1.1, experimental. Text, images and tool calls. Maintainer: [@felladrin](https://github.com/felladrin).
 
 Supported: Linux on Strix Halo (gfx1151), with Gufo 0.41.0 (extension API 0.3.76), where every number below was measured. It also builds and passes its CPU checks on Gufo 0.42.0 (API 0.3.92), but prefill was 2.5 % slower there than on 0.41.0 in the same session, so I serve it on 0.41.0. (Decode speed varies too much between runs of this model to compare the two.)
 
@@ -103,6 +103,8 @@ These environment variables of the server process turn on diagnostics. None of t
 - `MM31_DEBUG`: log each layer's steps.
 - `MM31_SUMS`: log the sum of every named intermediate tensor, to compare with llama.cpp's; `MM31_VALS` adds the first and last values of the first rows. Slow.
 
+These belong to the prototype in `proto/`, which reads them itself; the extension compiles them out, so an inherited variable cannot change what the server returns. What the extension does read is `GGML_NO_BACKTRACE=1`, which stops the vendored ggml forking `gdb` into the server when a `GGML_ASSERT` or an uncaught exception ends the process.
+
 ## How it works
 
 - Engine (`src/engine.cpp`): ggml (HIP) graphs per layer. Dense weights stay in GPU memory; routed experts (16.2 MiB each in `UD-IQ2_XXS`) stream from the memory-mapped GGUF through a per-layer cache in GPU memory. Prefill steps of 100 tokens or more stage the routed experts of a layer while 8 reader threads prefetch the next layer's uncached experts; shorter steps read only the experts they miss. Decode runs the cached experts on the GPU and the missed ones on the CPU at the same time, then adds the missed ones to the cache.
@@ -138,6 +140,7 @@ What it checks:
 ## Releases
 
 - 0.1.0 (2026-12-13): first release.
+- 0.1.1 (2026-12-15): the reviewer's non-blocking notes. The model sources are pinned and `models.lock.json` records every file's size and SHA-256; the vendored ggml's settings stay out of the CMake cache, so a second extension keeps its own; the diagnostics variables are compiled out of the module; and a ggml assert no longer forks `gdb` into the server.
 
 ## Licenses
 

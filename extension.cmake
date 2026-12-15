@@ -33,8 +33,15 @@ endif()
 if(ENGINE_ENABLE_HIP)
   # Vendored ggml (llama.cpp 1f48d0c2df, MIT, third_party/ggml/LICENSE): CPU and
   # HIP backends, static, position-independent and with hidden symbols, so the
-  # module carries its own copy and cannot clash with another module's ggml.
+  # module carries its own copy and its symbols cannot clash with another module's.
   # It keeps upstream's release flags (-O3), which the engine was measured with.
+  #
+  # Every knob below is a plain variable, not a cache entry. gufo includes this file in a
+  # wrapper subdirectory, so plain variables already stop at it, while `CACHE ... FORCE`
+  # writes the global cache: the next extension's ggml would inherit ours. A normal variable
+  # shadows ggml's option() and leaves nothing behind (measured with the SDK's cmake 4.4.4).
+  # CMakeCache.txt still records ggml's own defaults for the knobs not named here; those were
+  # there before, and reading one of them back tells you nothing about this build.
   set(BUILD_SHARED_LIBS OFF)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
   set(CMAKE_C_VISIBILITY_PRESET hidden)
@@ -44,12 +51,12 @@ if(ENGINE_ENABLE_HIP)
   foreach(lang C CXX HIP)
     set(CMAKE_${lang}_FLAGS_RELWITHDEBINFO "-O3 -DNDEBUG")
   endforeach()
-  set(GGML_HIP ON CACHE BOOL "" FORCE)
-  set(GGML_CPU ON CACHE BOOL "" FORCE)
+  set(GGML_HIP ON)
+  set(GGML_CPU ON)
   # `gufo extension install` builds with NIX_ENFORCE_NO_NATIVE, whose compiler wrapper drops -march=native
   # ("Skipping impure flag"), which left the CPU experts on baseline x86-64 code (~3x slower decode). Name the
   # instruction sets of the CPU that builds the module instead; extensions build on the machine that runs them.
-  set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+  set(GGML_NATIVE OFF)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND EXISTS /proc/cpuinfo)
     file(STRINGS /proc/cpuinfo cpu_flags REGEX "^flags" LIMIT_COUNT 1)
     string(REPLACE " " ";" cpu_flags "${cpu_flags}")
@@ -59,20 +66,23 @@ if(ENGINE_ENABLE_HIP)
       list(GET pair 0 cpu_flag)
       list(GET pair 1 ggml_option)
       if(cpu_flag IN_LIST cpu_flags)
-        set(GGML_${ggml_option} ON CACHE BOOL "" FORCE)
+        set(GGML_${ggml_option} ON)
       else()
-        set(GGML_${ggml_option} OFF CACHE BOOL "" FORCE)
+        set(GGML_${ggml_option} OFF)
       endif()
     endforeach()
   endif()
-  set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
-  set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-  set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-  set(GGML_CCACHE OFF CACHE BOOL "" FORCE)
+  set(GGML_BACKEND_DL OFF)
+  set(GGML_BUILD_TESTS OFF)
+  set(GGML_BUILD_EXAMPLES OFF)
+  set(GGML_CCACHE OFF)
   # Gufo validates every target here and rejects list-valued generator
   # expressions, which ggml's warning flags use.
-  set(GGML_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
+  set(GGML_ALL_WARNINGS OFF)
   set(GGML_STANDALONE OFF)
+  # Known limit: ggml's targets are named ggml, ggml-base, ggml-cpu, ggml-hip and CMake
+  # target names are global, so selecting this extension and mimo_v26 in one configure
+  # fails on the second one. The vendored ggml has no target prefix to rename them with.
   add_subdirectory("${GUFO_EXTENSION_BUILD_ROOT}/third_party/ggml"
     "${CMAKE_CURRENT_BINARY_DIR}/ggml" EXCLUDE_FROM_ALL)
 endif()
