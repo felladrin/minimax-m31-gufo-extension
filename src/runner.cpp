@@ -527,7 +527,6 @@ public:
          std::optional<sampling::TextSamplingDefaults> sampling_defaults,
          std::shared_ptr<vision::Encoder> vision, std::string vision_identity)
       : tokenizer_(std::move(tokenizer)),
-        namespace_token_(tokenizer_->Find(kNs)),
         context_(context),
         sessions_(sessions),
         sampling_defaults_(std::move(sampling_defaults)),
@@ -637,6 +636,12 @@ public:
   }
   ReasoningTags ReasoningBudgetTags() const override {
     return {kThinkOpen, kThinkClose, {kThinkClose}};
+  }
+  // The model's own call syntax, registered by the provider (text_contract.cpp).
+  // Gufo then constrains and parses MiniMax's native tags instead of the JSON
+  // form the extension prompted for before.
+  std::string ToolDialectId() const override {
+    return std::string(kToolDialectId);
   }
 
   // Raw prompts map control-token spellings to their tokens, as the chat
@@ -818,11 +823,11 @@ private:
       const std::vector<std::int32_t>& tokens) {
     return {tokens.begin(), tokens.end()};
   }
-  // Generated text without MiniMax's tool namespace token: Gufo parses calls
-  // in its JSON form (chat_template.cpp), so a native `]<]minimax[>[` before
-  // `<tool_call>` would otherwise leak into the content.
+  // The namespace token is part of the native call syntax the dialect's
+  // grammar writes, so the constraint vocabulary must expose it: a token that
+  // maps to no text cannot be sampled. It is ordinary content outside a call.
   std::string OutputPiece(std::int32_t token) const {
-    return token == namespace_token_ ? std::string{} : tokenizer_->Piece(token);
+    return tokenizer_->Piece(token);
   }
   std::int32_t Token(ext::TextRunnerToken token) const {
     if (token >= tokenizer_->VocabSize())
@@ -865,7 +870,6 @@ private:
   }
 
   std::unique_ptr<Tokenizer> tokenizer_;
-  std::int32_t namespace_token_;
   std::uint32_t context_;
   std::size_t sessions_;
   std::optional<sampling::TextSamplingDefaults> sampling_defaults_;
