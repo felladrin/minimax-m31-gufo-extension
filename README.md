@@ -103,6 +103,8 @@ These environment variables of the server process turn on diagnostics. None of t
 - `MM31_DEBUG`: log each layer's steps.
 - `MM31_SUMS`: log the sum of every named intermediate tensor, to compare with llama.cpp's; `MM31_VALS` adds the first and last values of the first rows. Slow.
 
+These belong to the prototype in `proto/`, which reads them itself; the extension compiles them out, so an inherited variable cannot change what the server returns. What the extension does read is `GGML_NO_BACKTRACE=1`, which stops the vendored ggml forking `gdb` into the server when a `GGML_ASSERT` or an uncaught exception ends the process.
+
 ## How it works
 
 - Engine (`src/engine.cpp`): ggml (HIP) graphs per layer. Dense weights stay in GPU memory; routed experts (16.2 MiB each in `UD-IQ2_XXS`) stream from the memory-mapped GGUF through a per-layer cache in GPU memory. Prefill steps of 100 tokens or more stage the routed experts of a layer while 8 reader threads prefetch the next layer's uncached experts; shorter steps read only the experts they miss. Decode runs the cached experts on the GPU and the missed ones on the CPU at the same time, then adds the missed ones to the cache.
