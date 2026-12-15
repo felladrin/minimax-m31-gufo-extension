@@ -66,6 +66,19 @@ static double now_s() {
 
 [[noreturn]] static void die(const std::string& m) { throw std::runtime_error("minimax-m31: " + m); }
 
+// The MM31_* knobs belong to the prototype's driver (proto/mm31.cpp reads its own copies). Only
+// that build defines MM31_STANDALONE; in the module an inherited variable must not change what
+// the server returns, or how much of the machine it spends.
+#ifdef MM31_STANDALONE
+static const char* knob(const char* name) { return getenv(name); }
+#else
+static constexpr const char* knob(const char*) { return nullptr; }
+#endif
+
+// A failed GGML_ASSERT would otherwise print, walk the stack and fork gdb into the host process
+// (ggml's own ggml_print_backtrace). This keeps the message and drops the debugger.
+static void abort_message(const char* message) { fprintf(stderr, "minimax-m31: %s\n", message); }
+
 // ---------------------------------------------------------------------------------------------
 // Model files
 
@@ -625,7 +638,7 @@ struct G {
   void expand(ggml_tensor* t) { ggml_build_forward_expand(gf, t); }
   std::vector<std::pair<std::string, ggml_tensor*>> dbg;
   void sum(const std::string& name, ggml_tensor* t) {
-    if (!getenv("MM31_SUMS")) return;
+    if (!knob("MM31_SUMS")) return;
     if (t->type != GGML_TYPE_F32) t = ggml_cast(c, t, GGML_TYPE_F32);
     if (!ggml_is_contiguous(t)) t = ggml_cont(c, t);
     ggml_set_output(t);
@@ -662,7 +675,7 @@ static std::vector<std::array<ggml_tensor*, 3>> g_cpu_ex;  // per layer: gate, u
 static void init_cpu_experts() {
   g_cpu = ggml_backend_cpu_init();
   if (!g_cpu) die("no CPU backend");
-  const char* nt = getenv("MM31_CPU_THREADS");
+  const char* nt = knob("MM31_CPU_THREADS");
   ggml_backend_cpu_set_n_threads(g_cpu, nt ? atoi(nt) : (int)std::max(4u, std::thread::hardware_concurrency() / 2));
   g_cpu_alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(g_cpu));
   std::vector<ggml_backend_buffer_t> bufs;
@@ -768,7 +781,7 @@ static void run(G& g) {
     double sm = 0;
     for (float f : v) sm += f;
     fprintf(stderr, "SUM %-16s %lld x %lld x %lld = %.6f\n", name.c_str(), (long long)t->ne[0], (long long)t->ne[1], (long long)t->ne[2], sm);
-    if (getenv("MM31_VALS"))
+    if (knob("MM31_VALS"))
       for (int64_t r = 0; r < std::min<int64_t>(5, ggml_nelements(t) / t->ne[0]); ++r)
         fprintf(stderr, "    [%.4f %.4f %.4f ... %.4f %.4f %.4f]\n", v[r * t->ne[0]], v[r * t->ne[0] + 1], v[r * t->ne[0] + 2],
                 v[r * t->ne[0] + t->ne[0] - 3], v[r * t->ne[0] + t->ne[0] - 2], v[r * t->ne[0] + t->ne[0] - 1]);
@@ -959,7 +972,7 @@ static void post_attn(G& g, int l, const Step& s, ggml_tensor* x, ggml_tensor* o
   Layer& L = g_layers[l];
   ggml_context* c = g.c;
   const int T = s.T, D = h.head_dim, Hd = h.n_head_kv;
-  if (getenv("MM31_SUMS") && s.p0 == 0) {
+  if (knob("MM31_SUMS") && s.p0 == 0) {
     // reference: standard GQA flash attention over positions 0..T-1 with a causal mask
     ggml_tensor* qs = ggml_permute(c, cols(c, g_q, T), 0, 2, 1, 3);  // [D, T, 64]
     ggml_tensor* ks = ggml_permute(c, ggml_view_3d(c, L.kc, D, Hd, T, L.kc->nb[1], L.kc->nb[2], 0), 0, 2, 1, 3);
@@ -1208,7 +1221,7 @@ static void build_C(G& g, int l, int T, ggml_tensor* const exps[3], const std::v
 // 64 tokens 5-11 s without the prefetch, 11-20 s with it; 100 tokens 14-16 s against 12 s; 228 tokens
 // 18-26 s against 12 s.
 static int g_sweep = 100;
-static bool g_dbg = getenv("MM31_DEBUG") != nullptr;
+static bool g_dbg = knob("MM31_DEBUG") != nullptr;
 #define DBG(...) do { if (g_dbg) { fprintf(stderr, __VA_ARGS__); fflush(stderr); } } while (0)
 static double g_t_graph = 0, g_t_experts = 0, g_tA = 0, g_tC = 0, g_t_cpu = 0;
 
@@ -1247,7 +1260,7 @@ static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std:
     double ta = now_s();
     std::vector<int32_t> ids_host;
     bool merged = false;
-    if (T == 1 && !getenv("MM31_NO_MERGE")) {
+    if (T == 1 && !knob("MM31_NO_MERGE")) {
       // one graph for attention and router: no host union for a single token
       G g;
       ggml_tensor* pos = g.in(GGML_TYPE_I32, {T}, s.pos);
@@ -1546,6 +1559,7 @@ static size_t session_bytes() {
 
 void Load(const Options& o) {
   if (g_loaded) die("the engine is already loaded in this process");
+  ggml_set_abort_callback(abort_message);
   if (o.context < 256 || o.ubatch < 1) die("invalid context or ubatch");
   g_ctx = o.context;
   g_tmax = o.ubatch;
@@ -1650,7 +1664,7 @@ std::vector<float> Forward(Session* s, std::span<const std::int32_t> tokens, int
   }
   // MM31_STATS: every 50 single-token calls, where decode time went (engine sections, admission waits, and the
   // gap between calls, which is the host's time)
-  static const bool stats = getenv("MM31_STATS") != nullptr;
+  static const bool stats = knob("MM31_STATS") != nullptr;
   if (!stats || tokens.size() != 1) return forward(std::vector<int32_t>(tokens.begin(), tokens.end()), p0, rows);
   static int n = 0;
   static double last_end = 0, wall = 0, gap = 0, a0, c0, cpu0, adm0, exp0, gr0;
