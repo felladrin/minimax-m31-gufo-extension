@@ -8,6 +8,8 @@
 
 void minimax_m31_provider_register(gufo::ext::Registry& registry) {
   namespace mm = gufo::models::minimax_m31;
+  // Before any runner exists: the runner selects this dialect by identity.
+  gufo::ext::RegisterToolDialect(mm::Dialect());
   registry.AddProvider(
       gufo::ext::generated::extension_minimax_m31::kProvider_minimax_m31);
   registry.AddTextProvider({

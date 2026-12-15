@@ -6,9 +6,9 @@ It reads the [unsloth/MiniMax-M3.1-Flash-GGUF](https://huggingface.co/unsloth/Mi
 
 Files with NVFP4 experts load too (`UD-IQ3_S` has them in three layers, each with a per-expert `.scale` tensor), but all the numbers below are from `UD-IQ2_XXS`.
 
-Status: 0.1.1, experimental. Text, images and tool calls. Maintainer: [@felladrin](https://github.com/felladrin).
+Status: 0.2.0, experimental. Text, images and tool calls. Maintainer: [@felladrin](https://github.com/felladrin).
 
-Supported: Linux on Strix Halo (gfx1151), with Gufo 0.41.0 (extension API 0.3.76), where every number below was measured. It also builds and passes its CPU checks on Gufo 0.42.0 (API 0.3.92), but prefill was 2.5 % slower there than on 0.41.0 in the same session, so I serve it on 0.41.0. (Decode speed varies too much between runs of this model to compare the two.)
+Supported: Linux on Strix Halo (gfx1151). Every number below was measured on Gufo 0.41.0 (extension API 0.3.76); this branch also needs a Gufo built from main after gufo-org/gufo#2016 (API 0.3.97), because the native tool dialect uses its keyed tag closers, so 0.41.0 and 0.42.0 (API 0.3.92) no longer build it. On 0.42.0 prefill was 2.5 % slower than on 0.41.0 in the same session, so I serve it on 0.41.0. (Decode speed varies too much between runs of this model to compare the two.)
 
 ## Numbers
 
@@ -45,7 +45,11 @@ Provider options (`serve`, `prompt`, `chat`, `bench`):
 | `--expert-cache-gib` | 40 | 0-120 | GPU memory for cached routed experts |
 | `--prefill-ubatch` | 16384 | 1-32768 | Prompt tokens per prefill pass |
 
-Tool calls use Gufo's JSON form (`<tool_call>{"name": ..., "arguments": {...}}</tool_call>`), not MiniMax's native syntax, because MiniMax closes each argument with its own key tag (`]<]minimax[>[</city>`) and Gufo's tagged-argument grammar can't express that yet. So, tool-call quality may be lower than with the native format.
+Tool calls use MiniMax's own syntax, which the extension registers as a Gufo tool dialect: every tag behind the `]<]minimax[>[` namespace token, each argument closed by a tag repeating its key (`]<]minimax[>[<city>Recife]<]minimax[>[</city>`), and one `<tool_call>` block holding every call. That per-key closer needs Gufo's `TaggedArguments` keyed closers (gufo-org/gufo#2016), so this needs a Gufo built from main after that commit: no release has it yet (0.42.0 is extension API 0.3.92, the closers landed at 0.3.97).
+
+A nested object or array is not spelled as the template's XML yet — Gufo's value syntax has no XML spelling, so the grammar writes it as JSON inside the parameter's tags. The parser reads both.
+
+Two limits of the native format, both inherited from the template. `true` and `false` are the only scalars it writes through `tojson`, so a parameter reads back as a JSON boolean and a string parameter whose whole value is the word `true` reads back as one too; every other value is text, and Gufo takes the JSON reading when the schema's `const`/`enum` lists it. And the grammar admits no text after a call: tagged arguments end the output, as for DeepSeek and Qwen.
 
 ### Containers: allow io_uring
 
@@ -139,8 +143,9 @@ What it checks:
 
 ## Releases
 
-- 0.1.0 (2026-12-13): first release.
+- 0.2.0 (2026-12-15): MiniMax's own tool-call syntax, registered as a Gufo tool dialect; needs a Gufo built from main after gufo-org/gufo#2016 (extension API 0.3.97).
 - 0.1.1 (2026-12-15): the reviewer's non-blocking notes. The model sources are pinned and `models.lock.json` records every file's size and SHA-256; the vendored ggml's settings stay out of the CMake cache, so a second extension keeps its own; the diagnostics variables are compiled out of the module; and a ggml assert no longer forks `gdb` into the server.
+- 0.1.0 (2026-12-13): first release.
 
 ## Licenses
 

@@ -28,12 +28,29 @@ constexpr std::string_view kThinkingInstructions =
 constexpr std::string_view kToolsIntro =
     "\n\n# Tools\nYou may call one or more tools to assist with the user "
     "query.\nHere are the tools available in JSONSchema format:\n\n<tools>\n";
-// MiniMax's own call syntax (nested XML closed by per-key tags) has no Gufo
-// grammar yet, so tool calls use Gufo's built-in JSON form: the server
-// constrains `<tool_call>{"name":...,"arguments":{...}}</tool_call>` and adds
-// its instruction to the system message (framing_suffix). The tool list keeps
-// the template's wording; its XML call example is left out.
-constexpr std::string_view kToolsOutro = "</tools>";
+// MiniMax's own call syntax, registered as a Gufo tool dialect
+// (text_contract.cpp), so the prompt keeps the template's wording and its XML
+// example: the model was trained on it and the grammar now enforces it.
+std::string ToolsOutro() {
+  std::string out = "</tools>\n\n";
+  out += "To call tools, wrap all invocations in a single ";
+  out += std::string(kNs) + "<tool_call>" + std::string(kNs) + "</tool_call>";
+  out += " block. Parameter values containing nested objects or arrays are "
+         "recursively expanded into XML elements. Example:\n\n";
+  out += std::string(kNs) + "<tool_call>\n";
+  out += std::string(kNs) + "<invoke name=\"tool-name-1\">";
+  out += std::string(kNs) + "<param-1>value-1" + std::string(kNs) + "</param-1>";
+  out += std::string(kNs) + "<param-2>" + std::string(kNs) + "<item>";
+  out += std::string(kNs) + "<key-a>val-a" + std::string(kNs) + "</key-a>";
+  out += std::string(kNs) + "<key-b>val-b" + std::string(kNs) + "</key-b>";
+  out += std::string(kNs) + "</item>" + std::string(kNs) + "</param-2>";
+  out += std::string(kNs) + "</invoke>\n";
+  out += std::string(kNs) + "<invoke name=\"tool-name-2\">";
+  out += std::string(kNs) + "<param-1>value-1" + std::string(kNs) + "</param-1>";
+  out += std::string(kNs) + "</invoke>\n";
+  out += std::string(kNs) + "</tool_call>";
+  return out;
+}
 
 std::string_view EffortName(ReasoningEffort effort) {
   switch (effort) {
@@ -71,34 +88,37 @@ private:
   std::vector<PromptPiece> pieces_;
 };
 
-// One call in Gufo's JSON tool form, compact as in the server's instruction.
-void RenderToolCalls(Builder& out, const ext::ChatMessage& message) {
-  bool first = true;
-  for (const auto& call : message.tool_calls) {
-    auto arguments = json::Value::object();
-    for (const auto& argument : call.arguments) {
-      json::Value value;
-      if (argument.is_string) {
-        value = json::Value(argument.value);
-      } else {
-        try {
-          value = json::parse(argument.value);
-        } catch (const std::exception&) {
-          value = json::Value(argument.value);
-        }
-      }
-      arguments[argument.name] = std::move(value);
-    }
-    auto body = json::Value::object();
-    body["name"] = json::Value(call.name);
-    body["arguments"] = std::move(arguments);
-    if (!first)
-      out.Frame("\n");
-    first = false;
-    out.Frame("<tool_call>");
-    out.Text(body.dump(json::Value::Numbers::kAsParsed));
-    out.Frame("</tool_call>");
+// One argument as the template writes it: a string as it is, a boolean or a
+// container as JSON (its `to_xml`).
+std::string ArgumentText(const ext::ChatMessage::ToolArgument& argument) {
+  if (argument.is_string)
+    return argument.value;
+  try {
+    return json::parse(argument.value).dump(json::Value::Numbers::kAsParsed);
+  } catch (const std::exception&) {
+    return argument.value;
   }
+}
+
+// The template's history rendering: one `<tool_call>` block holding every
+// call, each an `<invoke name="…">` whose arguments are tags that close with
+// their own key (the template's `to_xml`).
+void RenderToolCalls(Builder& out, const ext::ChatMessage& message) {
+  if (message.tool_calls.empty())
+    return;
+  out.Frame(std::string(kNs) + "<tool_call>\n");
+  for (const auto& call : message.tool_calls) {
+    out.Frame(std::string(kNs) + "<invoke name=\"");
+    out.Text(call.name);
+    out.Frame("\">");
+    for (const auto& argument : call.arguments) {
+      out.Frame(std::string(kNs) + "<" + argument.name + ">");
+      out.Text(ArgumentText(argument));
+      out.Frame(std::string(kNs) + "</" + argument.name + ">");
+    }
+    out.Frame(std::string(kNs) + "</invoke>\n");
+  }
+  out.Frame(std::string(kNs) + "</tool_call>");
 }
 
 // The template renders `tool.function | tojson`; Gufo's definition_json is the
@@ -193,7 +213,7 @@ std::vector<PromptPiece> RenderChat(const ext::ChatRequest& request,
       out.Text(ToolDefinition(tool));
       out.Frame("</tool>\n");
     }
-    out.Frame(kToolsOutro);
+    out.Frame(ToolsOutro());
   }
   // Server-written instructions (tool form, response format).
   if (developer)
