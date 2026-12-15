@@ -1,0 +1,57 @@
+name: build
+
+# Builds the extension module against Gufo's SDK image, the way `gufo extension install`
+# does: no GPU device and no model. The checks in tests/ read the 125 GiB weights and a
+# llama.cpp reference build, so they do not run here; this job is what catches a manifest,
+# CMake or API-version regression before a human builds it.
+#
+# GUFO_RUNTIME is the Gufo the module is built against. This repo's extension.json floor is
+# 0.3.97 (gufo-org/gufo#2016), which no release carries: 0.42.0 is 0.3.92 and 0.41.0 is 0.3.76,
+# and both refuse a manifest at that floor. `edge` is main (0.3.102 today). Pin a release here
+# as soon as one carries 0.3.97.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  GUFO_RUNTIME: edge
+  GUFO_EXTENSION: minimax_m31
+
+jobs:
+  module:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the module
+        run: |
+          podman run --rm -i --userns=keep-id -e GUFO_EXTENSION -v "$PWD":/src \
+            "ghcr.io/gufo-org/toolboxes/gufo-runtime:${GUFO_RUNTIME}" sh -s <<'SCRIPT'
+          set -e
+          SDK=/lib/gufo/sdk
+          CM=$(sed -n 's/.*"cmake" : "\(.*\)",*/\1/p' "$SDK/sdk.json" | head -1)
+          NJ=$(ls -d /nix/store/*-ninja-*/bin | head -1)
+          export PATH="$NJ:$PATH"
+          for v in HIP_CLANG_PATH HIP_DEVICE_LIB_PATH HIP_PATH HIP_PLATFORM HSA_PATH; do
+            export "$v=$(sed -n "s/.*\"$v\" : \"\(.*\)\",*/\1/p" "$SDK/sdk.json" | head -1)"
+          done
+          "$CM" -S "$SDK" -B /src/build -C "$SDK/profile.cmake" -G Ninja \
+            -DCMAKE_MAKE_PROGRAM="$NJ/ninja" \
+            -DGUFO_EXTENSION_DIRS=/src -DGUFO_EXTENSION_MODULES="$GUFO_EXTENSION"
+          "$CM" --build /src/build -j "$(nproc)"
+          ls -l /src/build/extension-modules/
+          SCRIPT
+
+      - name: The module carries its own ggml
+        # The vendored ggml's HIP backend is linked in, which is what GGML_HIP reaching that
+        # build looks like from outside it.
+        run: nm -D -u "build/extension-modules/gufo-ext-$GUFO_EXTENSION.so" | grep -q hipLaunchKernel
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gufo-ext-minimax_m31
+          path: build/extension-modules/*.so
+          if-no-files-found: error
