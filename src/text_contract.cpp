@@ -158,7 +158,7 @@ Step ScanBlock(std::string_view text, std::size_t* at, bool partial,
       // so `<item>` and `<key-a>` do not end the parameter that holds them.
       std::size_t cursor = value;
       std::size_t end = value;
-      int depth = 0;
+      std::vector<std::string_view> open;  // nested tags, innermost last
       bool closed = false;
       while (cursor < text.size()) {
         const auto next = text.find(kTagOpen, cursor);
@@ -173,26 +173,31 @@ Step ScanBlock(std::string_view text, std::size_t* at, bool partial,
         const Tag tag =
             ReadTag(text, cursor + (closing ? kTagCloseOpen.size()
                                             : kTagOpen.size()));
-        if (closing && depth == 0 && tag.name == key.name && tag.closed) {
-          end = cursor;
-          closed = true;
-          break;
-        }
         if (!tag.closed) {
           cursor = text.size();
           ran_out = true;
           break;
         }
+        // A closer must name the tag it closes, the parameter's own at the top
+        // level. The grammar refuses any other, so report the call malformed
+        // instead of repairing it.
         if (closing) {
-          if (depth == 0) {
-            // A closer naming another key. The grammar refuses it, so report
-            // the call malformed instead of repairing it.
+          if (!open.empty()) {
+            if (open.back() != tag.name) {
+              cursor = text.size();
+              break;
+            }
+            open.pop_back();
+          } else if (tag.name == key.name) {
+            end = cursor;
+            closed = true;
+            break;
+          } else {
             cursor = text.size();
             break;
           }
-          --depth;
         } else {
-          ++depth;
+          open.push_back(tag.name);
         }
         cursor = tag.end;
       }
@@ -209,6 +214,9 @@ Step ScanBlock(std::string_view text, std::size_t* at, bool partial,
     if (starts("\n"))
       ++p;
   }
+  // The text ran out here, so a later chunk could still finish the block: an
+  // ordinary chunk boundary between `</invoke>` and `</tool_call>` is one.
+  ran_out = ran_out || p >= text.size();
   if (!ran_out) {
     call.valid = false;
     call.complete = true;
@@ -305,9 +313,9 @@ ext::ToolDialect Dialect() {
   dialect.format = sampling::JsonConstraint::ToolFormat::kJson;
   dialect.markers = {kBlockOpen};
   dialect.reasoning_markers = {kCallHeader};
-  // Every closing tag carries the namespace token, so the grammar writes them
-  // as part of a call and there is no bare echo left to strip.
-  dialect.closers = {};
+  // The block's closer is the only bare echo worth stripping: every other tag
+  // is part of a call the grammar writes.
+  dialect.closers = {kBlockClose};
   dialect.scan_tool_calls = &ScanToolCalls;
   dialect.id = std::string(kToolDialectId);
   dialect.syntax = ToolGrammarSyntax();

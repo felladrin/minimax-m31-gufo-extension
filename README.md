@@ -49,6 +49,8 @@ Tool calls use MiniMax's own syntax, which the extension registers as a Gufo too
 
 A nested object or array is not spelled as the template's XML yet — Gufo's value syntax has no XML spelling, so the grammar writes it as JSON inside the parameter's tags. The parser reads both.
 
+Two limits of the native format, both inherited from the template. `true` and `false` are the only scalars it writes through `tojson`, so a parameter reads back as a JSON boolean and a string parameter whose whole value is the word `true` reads back as one too; every other value is text, and Gufo takes the JSON reading when the schema's `const`/`enum` lists it. And the grammar admits no text after a call: tagged arguments end the output, as for DeepSeek and Qwen.
+
 ### Containers: allow io_uring
 
 If Gufo runs in a container (podman or Docker), its seccomp profile must allow `io_uring_setup` and `io_uring_register`. The default profiles block them. Gufo uses them to pin its prompt cache memory (see Gufo's `docs/internal/cache.md`), and without the pin the kernel keeps pausing the GPU queues (in my first test, a 200-token answer still hadn't finished after 29 minutes).

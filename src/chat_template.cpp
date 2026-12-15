@@ -28,11 +28,6 @@ constexpr std::string_view kThinkingInstructions =
 constexpr std::string_view kToolsIntro =
     "\n\n# Tools\nYou may call one or more tools to assist with the user "
     "query.\nHere are the tools available in JSONSchema format:\n\n<tools>\n";
-// MiniMax's own call syntax (nested XML closed by per-key tags) has no Gufo
-// grammar yet, so tool calls use Gufo's built-in JSON form: the server
-// constrains `<tool_call>{"name":...,"arguments":{...}}</tool_call>` and adds
-// its instruction to the system message (framing_suffix). The tool list keeps
-// the template's wording; its XML call example is left out.
 // MiniMax's own call syntax, registered as a Gufo tool dialect
 // (text_contract.cpp), so the prompt keeps the template's wording and its XML
 // example: the model was trained on it and the grammar now enforces it.

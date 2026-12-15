@@ -369,6 +369,62 @@ static void CheckToolDialect() {
     CHECK(calls.empty(), "the final parse of an unfinished block keeps %zu call(s) as text",
           calls.size());
   }
+  // How a value's type is read without a schema: the template writes booleans
+  // with tojson and containers as JSON, everything else verbatim, so `true` is
+  // a JSON value and `1` or a brace-less word is the string it looks like.
+  ScanCheck(
+      "]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"a\">]<]minimax[>[<b>true"
+      "]<]minimax[>[</b>]<]minimax[>[<n>1]<]minimax[>[</n>]<]minimax[>[<w>true-ish"
+      "]<]minimax[>[</w>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>",
+      "a", "n", "1", true);
+  {
+    const auto& markers = Markers();
+    std::vector<gufo::ext::ScannedToolCall> calls;
+    std::vector<std::pair<std::size_t, std::size_t>> spans;
+    mm::ScanToolCalls(
+        "]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"a\">]<]minimax[>[<b>true"
+        "]<]minimax[>[</b>]<]minimax[>[<w>true-ish]<]minimax[>[</w>]<]minimax[>[</invoke>\n"
+        "]<]minimax[>[</tool_call>",
+        markers, &calls, &spans, false);
+    CHECK(calls.size() == 1 && calls[0].arguments.size() == 2 &&
+              !calls[0].arguments[0].is_string && calls[0].arguments[1].is_string,
+          "`true` reads as a value and `true-ish` as a string (%zu arguments)",
+          calls.empty() ? 0 : calls[0].arguments.size());
+  }
+  // A chunk boundary between `</invoke>` and `</tool_call>`: the block is not
+  // finished, so it streams as unfinished and never as a malformed call.
+  {
+    const std::vector<std::string_view> markers = Markers();
+    const std::string boundary =
+        "]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"a\">"
+        "]<]minimax[>[<x>1]<]minimax[>[</x>]<]minimax[>[</invoke>\n";
+    std::vector<gufo::ext::ScannedToolCall> calls;
+    std::vector<std::pair<std::size_t, std::size_t>> spans;
+    mm::ScanToolCalls(boundary, markers, &calls, &spans, true);
+    CHECK(calls.size() == 1 && !calls[0].complete && calls[0].valid,
+          "a block cut at the invoke boundary streams %zu unfinished, not malformed, "
+          "call(s) (valid=%d complete=%d)",
+          calls.size(), calls.empty() ? -1 : int(calls[0].valid),
+          calls.empty() ? -1 : int(calls[0].complete));
+    CHECK(spans.empty(), "an unfinished block has no span");
+  }
+  // A mismatched closer inside a nested value: the depth count keeps `<item>`
+  // and `<key-a>` inside the parameter, and only the parameter's own closer
+  // ends it. One that names another key is still malformed.
+  {
+    const std::vector<std::string_view> markers = Markers();
+    std::vector<gufo::ext::ScannedToolCall> calls;
+    std::vector<std::pair<std::size_t, std::size_t>> spans;
+    mm::ScanToolCalls(
+        "]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"a\">"
+        "]<]minimax[>[<p>]<]minimax[>[<item>]<]minimax[>[<k>v]<]minimax[>[</q>"
+        "]<]minimax[>[</item>]<]minimax[>[</p>]<]minimax[>[</invoke>\n"
+        "]<]minimax[>[</tool_call>",
+        markers, &calls, &spans, false);
+    CHECK(calls.size() == 1 && !calls[0].valid,
+          "a mismatched closer inside a value makes %zu call(s), valid=%d (expected 1, 0)",
+          calls.size(), calls.empty() ? -1 : int(calls[0].valid));
+  }
   // Text without a marker is content.
   {
     std::vector<gufo::ext::ScannedToolCall> calls;
