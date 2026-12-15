@@ -296,8 +296,9 @@ static void ScanCheck(const std::string& text, std::string_view name,
 static void CheckToolDialect() {
   const std::string ns = "]<]minimax[>[";
   const auto syntax = mm::ToolGrammarSyntax();
-  CHECK(syntax.open == ns + "<tool_call>\n", "grammar opens the block");
-  CHECK(syntax.name_prefix == ns + "<invoke name=\"" && syntax.name_suffix == "\">",
+  CHECK(syntax.open == ns + "<tool_call>", "grammar opens the block, as its marker");
+  CHECK(syntax.name_prefix == "\n" + ns + "<invoke name=\"" &&
+            syntax.name_suffix == "\">",
         "grammar opens the invoke");
   CHECK(syntax.close == ns + "</invoke>\n" && syntax.block_close == ns + "</tool_call>",
         "grammar closes the invoke and the block");

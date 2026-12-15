@@ -253,8 +253,10 @@ sampling::JsonConstraint::ToolSyntax ToolGrammarSyntax() {
   // admits: `close` ends each `<invoke>`, `block_close` ends the block, and
   // each argument's closer repeats its own key.
   return {
-      .open = std::string(kBlockOpen) + "\n",  // the grammar copies these
-      .name_prefix = std::string(kInvokeOpen),
+      // `open` is the dialect's marker, byte for byte: the host requires it.
+      // The template's newline after the block open belongs to the first call.
+      .open = std::string(kBlockOpen),
+      .name_prefix = "\n" + std::string(kInvokeOpen),
       .name_suffix = "\">",
       .close = std::string(kInvokeClose) + "\n",
       .block_close = std::string(kBlockClose),
