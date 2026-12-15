@@ -45,7 +45,9 @@ Provider options (`serve`, `prompt`, `chat`, `bench`):
 | `--expert-cache-gib` | 40 | 0-120 | GPU memory for cached routed experts |
 | `--prefill-ubatch` | 16384 | 1-32768 | Prompt tokens per prefill pass |
 
-Tool calls use Gufo's JSON form (`<tool_call>{"name": ..., "arguments": {...}}</tool_call>`), not MiniMax's native syntax, because MiniMax closes each argument with its own key tag (`]<]minimax[>[</city>`) and Gufo's tagged-argument grammar can't express that yet. So, tool-call quality may be lower than with the native format.
+Tool calls use MiniMax's own syntax, which the extension registers as a Gufo tool dialect: every tag behind the `]<]minimax[>[` namespace token, each argument closed by a tag repeating its key (`]<]minimax[>[<city>Recife]<]minimax[>[</city>`), and one `<tool_call>` block holding every call. That per-key closer needs Gufo's `TaggedArguments` keyed closers (gufo-org/gufo#2016), so this needs a Gufo built from main after that commit: no release has it yet (0.42.0 is extension API 0.3.92, the closers landed at 0.3.97).
+
+A nested object or array is not spelled as the template's XML yet — Gufo's value syntax has no XML spelling, so the grammar writes it as JSON inside the parameter's tags. The parser reads both.
 
 ### Containers: allow io_uring
 
