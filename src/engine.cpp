@@ -66,9 +66,10 @@ static double now_s() {
 
 [[noreturn]] static void die(const std::string& m) { throw std::runtime_error("minimax-m31: " + m); }
 
-// The MM31_* knobs belong to the prototype's driver (proto/mm31.cpp reads its own copies). Only
-// that build defines MM31_STANDALONE; in the module an inherited variable must not change what
-// the server returns, or how much of the machine it spends.
+// The MM31_* knobs belong to the prototype's driver, which keeps its own copies in
+// proto/mm31.cpp. No build in this repository defines MM31_STANDALONE, so the module always
+// compiles them out: an inherited variable must not change what the server returns, or how much
+// of the machine it spends.
 #ifdef MM31_STANDALONE
 static const char* knob(const char* name) { return getenv(name); }
 #else
@@ -76,7 +77,14 @@ static constexpr const char* knob(const char*) { return nullptr; }
 #endif
 
 // A failed GGML_ASSERT would otherwise print, walk the stack and fork gdb into the host process
-// (ggml's own ggml_print_backtrace). This keeps the message and drops the debugger.
+// (ggml's own ggml_print_backtrace). This keeps the message and drops the debugger. It covers
+// every ggml call the module makes: Load() runs before the vision encoder is built, and the
+// host-side target links no ggml.
+//
+// An uncaught C++ exception still reaches the std::set_terminate handler ggml installs while it
+// loads. That one is left alone on purpose: ggml chains only to whatever preceded it, so a
+// handler here that skipped ggml's would also drop Gufo's own (serve_process.cpp
+// ReportTerminationReason), trading the server's termination log for the fork.
 static void abort_message(const char* message) { fprintf(stderr, "minimax-m31: %s\n", message); }
 
 // ---------------------------------------------------------------------------------------------

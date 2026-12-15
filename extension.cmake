@@ -40,6 +40,8 @@ if(ENGINE_ENABLE_HIP)
   # wrapper subdirectory, so plain variables already stop at it, while `CACHE ... FORCE`
   # writes the global cache: the next extension's ggml would inherit ours. A normal variable
   # shadows ggml's option() and leaves nothing behind (measured with the SDK's cmake 4.4.4).
+  # CMakeCache.txt still records ggml's own defaults for the knobs not named here; those were
+  # there before, and reading one of them back tells you nothing about this build.
   set(BUILD_SHARED_LIBS OFF)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
   set(CMAKE_C_VISIBILITY_PRESET hidden)
