@@ -1,8 +1,12 @@
 #include "text_contract.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include <gufo/ext/gguf_reader.hpp>
 
@@ -91,26 +95,54 @@ bool IsJsonValue(std::string_view value) {
          value.starts_with('[');
 }
 
-// One `<tool_call>` block, with `at` at its open. On kCall, `at` is past the
-// block's `</tool_call>`; on kBroken the text is complete but not the native
-// syntax, and the call it holds is reported invalid; on kShort the text stops
-// inside the block, which `partial` streams as an unfinished call; on kDropped
-// the same truncation seen by a final parse, which leaves it as content.
+// `rest` is shorter than `literal` and could still grow into it: the text ran
+// out inside that literal.
+bool CouldBecome(std::string_view rest, std::string_view literal) {
+  return rest.size() < literal.size() && literal.starts_with(rest);
+}
+
+// What of an open value may stream: the host streams it as a string that later
+// chunks only extend (ext::ToolDialect), so stop before the namespace token
+// (the start of the value's closer, or of a nested tag) and before a tail that
+// may still become one; and hold back a value that may read as JSON, which the
+// final parse would not report as a longer string.
+std::optional<std::string_view> StreamableValue(std::string_view value) {
+  if (const auto ns = value.find(kNs); ns != std::string_view::npos)
+    value = value.substr(0, ns);
+  for (std::size_t k = std::min(value.size(), kNs.size() - 1); k > 0; --k)
+    if (kNs.starts_with(value.substr(value.size() - k))) {
+      value.remove_suffix(k);
+      break;
+    }
+  if (value.starts_with('{') || value.starts_with('[') ||
+      std::string_view("true").starts_with(value) ||
+      std::string_view("false").starts_with(value))
+    return std::nullopt;
+  return value;
+}
+
+// One `<tool_call>` block, with `at` at its open. Every `<invoke>` in it is one
+// call. On kCall, `at` is past the block's `</tool_call>`; on kBroken the text
+// is complete but not the native syntax, and the call it stopped in is reported
+// invalid; on kShort the text stops inside the block, which `partial` streams
+// with its last call unfinished; on kDropped the same truncation seen by a final
+// parse, which leaves it as content.
 Step ScanBlock(std::string_view text, std::size_t* at, bool partial,
                std::vector<ext::ScannedToolCall>* calls) {
-  ext::ScannedToolCall call;
-  call.valid = true;
+  std::vector<ext::ScannedToolCall> found;  // the invokes already closed
+  ext::ScannedToolCall call;                // the invoke being read
+  bool in_call = false;
   std::size_t p = *at + kBlockOpen.size();
+  auto rest = [&] { return text.substr(std::min(p, text.size())); };
   auto starts = [&](std::string_view literal) {
-    return text.substr(p).starts_with(literal);
+    return rest().starts_with(literal);
   };
   // The template's rendering puts a newline after the block open and after
   // every `</invoke>`.
   if (starts("\n"))
     ++p;
   // The parameter whose value is still open, for the partial case.
-  std::string open_key;
-  std::size_t open_value = 0;
+  std::optional<std::pair<std::string, std::size_t>> open_value;
   // The text ran out where the scan stopped, so later text could still complete
   // this block; a byte that is not the syntax is a different case.
   bool ran_out = false;
@@ -118,12 +150,18 @@ Step ScanBlock(std::string_view text, std::size_t* at, bool partial,
     if (starts(kBlockClose)) {
       p += kBlockClose.size();
       *at = p;
-      call.complete = true;
-      calls->push_back(std::move(call));
+      calls->insert(calls->end(), std::make_move_iterator(found.begin()),
+                    std::make_move_iterator(found.end()));
       return Step::kCall;
     }
-    if (!starts(kInvokeOpen))
+    if (!starts(kInvokeOpen)) {
+      ran_out = CouldBecome(rest(), kBlockClose) ||
+                CouldBecome(rest(), kInvokeOpen);
       break;
+    }
+    call = ext::ScannedToolCall{};
+    call.valid = true;
+    in_call = true;
     // The name ends at its closing quote, and `">` follows it.
     p += kInvokeOpen.size();
     const auto quote = text.find('"', p);
@@ -147,12 +185,20 @@ Step ScanBlock(std::string_view text, std::size_t* at, bool partial,
         invoke_closed = true;
         break;
       }
-      if (!starts(kTagOpen) || starts(kTagCloseOpen))
+      if (!starts(kTagOpen) || starts(kTagCloseOpen)) {
+        ran_out = CouldBecome(rest(), kInvokeClose) ||
+                  CouldBecome(rest(), kTagOpen);
         break;
+      }
       const Tag key = ReadTag(text, p + kTagOpen.size());
-      if (!key.closed || !IsTagName(key.name))
+      if (!key.closed) {
+        ran_out = key.name.empty() || IsTagName(key.name);
+        break;
+      }
+      if (!IsTagName(key.name))
         break;
       const std::size_t value = key.end;
+      open_value.emplace(std::string(key.name), value);
       // The value ends at the closer of its own key. A nested tag inside it
       // (the template's `to_xml` for objects and arrays) opens one more level,
       // so `<item>` and `<key-a>` do not end the parameter that holds them.
@@ -201,57 +247,66 @@ Step ScanBlock(std::string_view text, std::size_t* at, bool partial,
         }
         cursor = tag.end;
       }
+      // The text stops right after `<key>`: the value has not started yet.
+      if (!closed && value >= text.size())
+        ran_out = true;
       if (!closed)
         break;
       const auto raw = text.substr(value, end - value);
       call.arguments.push_back({std::string(key.name), std::string(raw),
                                 !IsJsonValue(raw)});
       p = end + kTagCloseOpen.size() + key.name.size() + 1;
-      open_key.clear();
+      open_value.reset();
     }
     if (!invoke_closed)
       break;
     if (starts("\n"))
       ++p;
+    call.complete = true;
+    found.push_back(std::move(call));
+    in_call = false;
   }
   // The text ran out here, so a later chunk could still finish the block: an
   // ordinary chunk boundary between `</invoke>` and `</tool_call>` is one.
   ran_out = ran_out || p >= text.size();
   if (!ran_out) {
-    call.valid = false;
-    call.complete = true;
+    // The invokes before the one that broke are calls of their own.
+    ext::ScannedToolCall broken;
+    broken.name = in_call ? call.name : std::string();
+    broken.arguments = in_call ? std::move(call.arguments)
+                               : std::vector<ext::ScannedToolArgument>{};
+    broken.valid = false;
+    broken.complete = true;
     *at = p;
-    calls->push_back(std::move(call));
+    calls->insert(calls->end(), std::make_move_iterator(found.begin()),
+                  std::make_move_iterator(found.end()));
+    calls->push_back(std::move(broken));
     return Step::kBroken;
   }
   if (!partial)
     return Step::kDropped;
-  // Streamed: the arguments already closed, and the one still open.
-  call.complete = false;
-  p = text.size();
-  {
-    // The last `<key>` seen without its closer, when the text stops in it.
-    if (!call.name.empty()) {
-      std::size_t scan = *at + kBlockOpen.size();
-      for (;;) {
-        const auto next = text.find(kTagOpen, scan);
-        if (next == std::string_view::npos || next >= p)
-          break;
-        const Tag tag = ReadTag(text, next + kTagOpen.size());
-        if (tag.closed && IsTagName(tag.name) &&
-            !text.substr(next).starts_with(kTagCloseOpen)) {
-          open_key.assign(tag.name);
-          open_value = tag.end;
-        }
-        scan = tag.end;
-      }
-      if (!open_key.empty() && open_value <= p)
+  // Streamed: the calls already closed, then the last one unfinished, with the
+  // arguments it closed and the one still open. Until `</tool_call>`, the last
+  // invoke may still be followed by more, so it stays unfinished even when its
+  // `</invoke>` is there.
+  if (in_call) {
+    call.complete = false;
+    if (open_value)
+      if (const auto value =
+              StreamableValue(text.substr(open_value->second)))
         call.unfinished = ext::ScannedToolArgument{
-            open_key, std::string(text.substr(open_value, p - open_value)), true};
-    }
-    calls->push_back(std::move(call));
-    return Step::kShort;
+            open_value->first, std::string(*value), true};
+    found.push_back(std::move(call));
+  } else if (!found.empty()) {
+    found.back().complete = false;
+  } else {
+    ext::ScannedToolCall empty;
+    empty.valid = true;
+    found.push_back(std::move(empty));
   }
+  calls->insert(calls->end(), std::make_move_iterator(found.begin()),
+                std::make_move_iterator(found.end()));
+  return Step::kShort;
 }
 
 }  // namespace
@@ -259,15 +314,19 @@ Step ScanBlock(std::string_view text, std::size_t* at, bool partial,
 sampling::JsonConstraint::ToolSyntax ToolGrammarSyntax() {
   // The bytes the chat template renders and the only spelling the grammar
   // admits: `close` ends each `<invoke>`, `block_close` ends the block, and
-  // each argument's closer repeats its own key.
+  // each argument's closer repeats its own key. The template's newline after
+  // `</invoke>` is written by what follows it (the next `name_prefix` or
+  // `block_close`), as in DeepSeek's syntax: on `close`, a second call would
+  // start with two newlines, so the model, which never saw that, ended the
+  // block after its first call instead.
   return {
       // `open` is the dialect's marker, byte for byte: the host requires it.
       // The template's newline after the block open belongs to the first call.
       .open = std::string(kBlockOpen),
       .name_prefix = "\n" + std::string(kInvokeOpen),
       .name_suffix = "\">",
-      .close = std::string(kInvokeClose) + "\n",
-      .block_close = std::string(kBlockClose),
+      .close = std::string(kInvokeClose),
+      .block_close = "\n" + std::string(kBlockClose),
       // A name ends at its closing quote; `<` and `>` would open a tag.
       .name_delimiters = "\"<>",
       .tagged =

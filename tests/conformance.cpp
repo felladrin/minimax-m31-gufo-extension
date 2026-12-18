@@ -300,9 +300,17 @@ static void CheckToolDialect() {
   CHECK(syntax.name_prefix == "\n" + ns + "<invoke name=\"" &&
             syntax.name_suffix == "\">",
         "grammar opens the invoke");
-  CHECK(syntax.close == ns + "</invoke>\n" && syntax.block_close == ns + "</tool_call>",
+  CHECK(syntax.close == ns + "</invoke>" && syntax.block_close == "\n" + ns + "</tool_call>",
         "grammar closes the invoke and the block");
-  CHECK(syntax.call_separator.empty(), "no call separator: every invoke ends in a newline");
+  CHECK(syntax.call_separator.empty(),
+        "no call separator: the next invoke's newline is its name_prefix's");
+  // Two calls render as the template does: one newline between the invokes.
+  CHECK(syntax.open + syntax.name_prefix + "a" + syntax.name_suffix + syntax.close +
+                syntax.call_separator + syntax.name_prefix + "b" + syntax.name_suffix +
+                syntax.close + syntax.block_close ==
+            ns + "<tool_call>\n" + ns + "<invoke name=\"a\">" + ns + "</invoke>\n" + ns +
+                "<invoke name=\"b\">" + ns + "</invoke>\n" + ns + "</tool_call>",
+        "two calls are spelled as the template renders them");
   CHECK(syntax.reasoning_header, "a call header ends the reasoning phase");
   const auto& tags = *syntax.tagged;
   CHECK(tags.parameter_open == ns + "<", "grammar opens a parameter");
@@ -325,10 +333,27 @@ static void CheckToolDialect() {
   ScanCheck(
             "before ]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"get_weather\">]<]minimax[>[<city>Recife]<]minimax[>[</city>]<]minimax[>[<unit>c]<]minimax[>[</unit>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call> tail",
             "get_weather", "city", "Recife");
-  // Two calls in one block, and a boolean the host reads as JSON.
-  ScanCheck(
-            "]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"a\">]<]minimax[>[<x>1]<]minimax[>[</x>]<]minimax[>[</invoke>\n]<]minimax[>[<invoke name=\"b\">]<]minimax[>[<y>true]<]minimax[>[</y>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>",
-            "b", "y", "true", false);
+  // Two calls in one block are two calls, each with its own arguments (the host
+  // takes one ScannedToolCall per call), and a boolean the host reads as JSON.
+  {
+    std::vector<gufo::ext::ScannedToolCall> calls;
+    std::vector<std::pair<std::size_t, std::size_t>> spans;
+    mm::ScanToolCalls(
+        "]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"a\">]<]minimax[>[<x>1]<]minimax[>[</x>"
+        "]<]minimax[>[</invoke>\n]<]minimax[>[<invoke name=\"b\">]<]minimax[>[<y>true]<]minimax[>[</y>"
+        "]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>",
+        Markers(), &calls, &spans, false);
+    CHECK(calls.size() == 2, "two invokes in one block make %zu call(s) (expected 2)", calls.size());
+    CHECK(calls.size() == 2 && calls[0].name == "a" && calls[0].valid && calls[0].complete &&
+              calls[0].arguments.size() == 1 && calls[0].arguments[0].name == "x" &&
+              calls[0].arguments[0].value == "1" && calls[0].arguments[0].is_string,
+          "the first call keeps its own argument");
+    CHECK(calls.size() == 2 && calls[1].name == "b" && calls[1].valid && calls[1].complete &&
+              calls[1].arguments.size() == 1 && calls[1].arguments[0].name == "y" &&
+              calls[1].arguments[0].value == "true" && !calls[1].arguments[0].is_string,
+          "the second call keeps its own argument, a boolean");
+    CHECK(spans.size() == 1, "one span for the block (%zu)", spans.size());
+  }
   // Nested values: the template's to_xml, which the depth count keeps inside.
   ScanCheck(
             "]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"a\">]<]minimax[>[<p>]<]minimax[>[<item>]<]minimax[>[<k>v]<]minimax[>[</k>]<]minimax[>[</item>]<]minimax[>[</p>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>",
@@ -424,6 +449,63 @@ static void CheckToolDialect() {
     CHECK(calls.size() == 1 && !calls[0].valid,
           "a mismatched closer inside a value makes %zu call(s), valid=%d (expected 1, 0)",
           calls.size(), calls.empty() ? -1 : int(calls[0].valid));
+  }
+  // Streaming, chunk by chunk: a streamed parse may only grow what it already
+  // reported, so the text a parameter's closer starts with never streams as
+  // part of the value, and a chunk that stops inside a tag is unfinished, never
+  // malformed. MiniMax writes the namespace token as one token, so a chunk
+  // boundary right after it is the common case.
+  {
+    const std::string head =
+        "]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"get_weather\">]<]minimax[>[<city>Recife";
+    for (const std::string tail : {"", "]<]min", "]<]minimax[>[", "]<]minimax[>[<", "]<]minimax[>[</",
+                                   "]<]minimax[>[</cit", "]<]minimax[>[</city"}) {
+      std::vector<gufo::ext::ScannedToolCall> calls;
+      std::vector<std::pair<std::size_t, std::size_t>> spans;
+      mm::ScanToolCalls(head + tail, Markers(), &calls, &spans, true);
+      CHECK(calls.size() == 1 && calls[0].valid && !calls[0].complete && calls[0].unfinished &&
+                calls[0].unfinished->name == "city" && calls[0].unfinished->value == "Recife",
+            "a value cut before its closer (+\"%s\") streams as Recife (got %s)", tail.c_str(),
+            calls.size() == 1 && calls[0].unfinished ? calls[0].unfinished->value.c_str() : "none");
+    }
+    // Cut inside the next key's tag, inside the invoke's closer, and inside the
+    // block's closer: still unfinished, with the closed argument.
+    for (const std::string tail :
+         {"]<]minimax[>[</city>]<]minimax[>[<un", "]<]minimax[>[</city>]<]minimax[>[</inv",
+          "]<]minimax[>[</city>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_c"}) {
+      std::vector<gufo::ext::ScannedToolCall> calls;
+      std::vector<std::pair<std::size_t, std::size_t>> spans;
+      mm::ScanToolCalls(head + tail, Markers(), &calls, &spans, true);
+      CHECK(calls.size() == 1 && calls[0].valid && !calls[0].complete &&
+                calls[0].name == "get_weather" && calls[0].arguments.size() == 1 &&
+                calls[0].arguments[0].value == "Recife",
+            "a chunk cut inside a tag (+\"%s\") streams one unfinished call (%zu, valid=%d)",
+            tail.c_str(), calls.size(), calls.empty() ? -1 : int(calls[0].valid));
+      CHECK(spans.empty(), "a cut block has no span");
+    }
+    // A second invoke still open: the first call is whole, the second streams.
+    {
+      std::vector<gufo::ext::ScannedToolCall> calls;
+      std::vector<std::pair<std::size_t, std::size_t>> spans;
+      mm::ScanToolCalls(head + "]<]minimax[>[</city>]<]minimax[>[</invoke>\n]<]minimax[>[<invoke name=\"get_time\">"
+                               "]<]minimax[>[<city>Lis",
+                        Markers(), &calls, &spans, true);
+      CHECK(calls.size() == 2 && calls[0].name == "get_weather" && calls[0].complete &&
+                calls[0].valid && calls[1].name == "get_time" && !calls[1].complete &&
+                calls[1].unfinished && calls[1].unfinished->value == "Lis",
+            "a block cut in its second invoke streams the first whole and the second open (%zu)",
+            calls.size());
+    }
+    // A value that will read as JSON (a container or a boolean) does not stream
+    // as a string: the final parse would not grow it.
+    for (const std::string value : {"[", "[{\"a\":", "{", "t", "tru", "fals"}) {
+      std::vector<gufo::ext::ScannedToolCall> calls;
+      std::vector<std::pair<std::size_t, std::size_t>> spans;
+      mm::ScanToolCalls("]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"a\">]<]minimax[>[<p>" + value,
+                        Markers(), &calls, &spans, true);
+      CHECK(calls.size() == 1 && !calls[0].unfinished,
+            "a value that may read as JSON (%s) is held back", value.c_str());
+    }
   }
   // Text without a marker is content.
   {
