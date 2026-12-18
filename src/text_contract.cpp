@@ -9,6 +9,7 @@
 #include <utility>
 
 #include <gufo/ext/gguf_reader.hpp>
+#include <gufo/ext/json.hpp>
 
 #include "chat_template.hpp"
 #include "engine.hpp"
@@ -59,8 +60,9 @@ static_assert(kTagOpen.starts_with(kNs) && kBlockOpen.starts_with(kNs) &&
               kBlockClose.starts_with(kNs) && kInvokeOpen.starts_with(kNs));
 
 // What scanning a block ended on: a complete call, a call that is not the
-// native syntax, or text that stops inside one.
-enum class Step { kCall, kBroken, kShort, kDropped };
+// native syntax, or text that stops inside one (streamed, cut after closed
+// invokes in a final parse, or cut before any).
+enum class Step { kCall, kBroken, kShort, kCut, kDropped };
 
 // The tag at `at` (its '<' already consumed): its name, the index after its
 // '>', and whether that '>' is there.
@@ -83,16 +85,27 @@ bool IsTagName(std::string_view name) {
          name.find_first_of("<>/\"= \t\r\n") == std::string_view::npos;
 }
 
-// The template writes booleans with tojson and every other value verbatim, so
-// its own wire format cannot tell the string "true" from the boolean. Read the
-// two booleans and JSON containers as values for the host to check against the
-// schema, and everything else as the string it is: a string argument that
-// happens to start with a brace or hold a number is not rejected for its
-// spelling, and the host still reads a number where the schema's const/enum
-// lists one (generation_parse's read_arguments).
+// The template writes booleans with tojson, containers as JSON and every
+// other value verbatim, with no type marker. Read the two booleans and a value
+// that parses whole as JSON as values for the host to check against the
+// schema, and everything else as the string it is. A leading brace or bracket
+// alone does not make JSON: the host refuses the whole call for a JSON value it
+// cannot parse (`[section]` of an INI file), while as a string it reaches a
+// `type: string` parameter unchanged; and the host still reads a number where
+// the schema's const/enum lists one (generation_parse's read_arguments). A
+// string whose whole text is valid JSON still reads as JSON: Gufo gives the
+// scanner no tool schemas, so the two are the same bytes.
 bool IsJsonValue(std::string_view value) {
-  return value == "true" || value == "false" || value.starts_with('{') ||
-         value.starts_with('[');
+  if (value == "true" || value == "false")
+    return true;
+  if (!value.starts_with('{') && !value.starts_with('['))
+    return false;
+  try {
+    (void)json::parse(value);
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
 }
 
 // `rest` is shorter than `literal` and could still grow into it: the text ran
@@ -125,8 +138,9 @@ std::optional<std::string_view> StreamableValue(std::string_view value) {
 // call. On kCall, `at` is past the block's `</tool_call>`; on kBroken the text
 // is complete but not the native syntax, and the call it stopped in is reported
 // invalid; on kShort the text stops inside the block, which `partial` streams
-// with its last call unfinished; on kDropped the same truncation seen by a final
-// parse, which leaves it as content.
+// with its last call unfinished; on kCut a final parse of that truncation keeps
+// the invokes already closed, which the stream sent whole; on kDropped it had
+// none and leaves the text as content.
 Step ScanBlock(std::string_view text, std::size_t* at, bool partial,
                std::vector<ext::ScannedToolCall>* calls) {
   std::vector<ext::ScannedToolCall> found;  // the invokes already closed
@@ -283,8 +297,16 @@ Step ScanBlock(std::string_view text, std::size_t* at, bool partial,
     calls->push_back(std::move(broken));
     return Step::kBroken;
   }
-  if (!partial)
-    return Step::kDropped;
+  // A final parse of a cut block (the output hit its token limit): the invokes
+  // already closed are calls, as the stream sent them once the next invoke
+  // began, and the host forgives only the unfinished one going missing.
+  if (!partial) {
+    if (found.empty())
+      return Step::kDropped;
+    calls->insert(calls->end(), std::make_move_iterator(found.begin()),
+                  std::make_move_iterator(found.end()));
+    return Step::kCut;
+  }
   // Streamed: the calls already closed, then the last one unfinished, with the
   // arguments it closed and the one still open. Until `</tool_call>`, the last
   // invoke may still be followed by more, so it stays unfinished even when its
@@ -361,6 +383,13 @@ void ScanToolCalls(std::string_view text,
         calls->insert(calls->end(), found.begin(), found.end());
       at = begin + marker.size();
       continue;
+    }
+    if (step == Step::kCut) {
+      // The closed invokes are calls; the cut one after them was never
+      // content, so the block's span runs to the end of the text.
+      calls->insert(calls->end(), found.begin(), found.end());
+      spans->emplace_back(begin, text.size());
+      break;
     }
     calls->insert(calls->end(), found.begin(), found.end());
     spans->emplace_back(begin, at);
