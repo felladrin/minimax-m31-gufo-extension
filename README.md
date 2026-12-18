@@ -10,7 +10,7 @@ Status: 0.2.1, experimental. Text, images and tool calls. Maintainer: [@felladri
 
 Requires Gufo 0.43.0 or later.
 
-Supported: Linux on Strix Halo (gfx1151). Every number below was measured on Gufo 0.41.0 (extension API 0.3.76); since 0.2.0 it needs Gufo 0.43.0 or later (extension API 0.3.111), because the native tool dialect uses the keyed tag closers of gufo-org/gufo#2016, which 0.43.0 is the first release to carry, so 0.41.0 and 0.42.0 (API 0.3.92) don't build it. On 0.42.0 prefill was 2.5 % slower than on 0.41.0 in the same session. (Decode speed varies too much between runs of this model to compare the two.)
+Supported: Linux on Strix Halo (gfx1151). Every number below was measured on Gufo 0.41.0 (extension API 0.3.76); the native tool dialect (since 0.2.0) uses the keyed tag closers of gufo-org/gufo#2016, so 0.41.0 and 0.42.0 (API 0.3.92) don't build it. 0.2.0 needed a Gufo built from main after that PR; 0.2.1 requires Gufo 0.43.0 (extension API 0.3.111), the first release with it. On 0.42.0 prefill was 2.5 % slower than on 0.41.0 in the same session. (Decode speed varies too much between runs of this model to compare the two.)
 
 ## Numbers
 
@@ -49,9 +49,10 @@ Provider options (`serve`, `prompt`, `chat`, `bench`):
 
 Tool calls use MiniMax's own syntax, which the extension registers as a Gufo tool dialect: every tag behind the `]<]minimax[>[` namespace token, each argument closed by a tag repeating its key (`]<]minimax[>[<city>Recife]<]minimax[>[</city>`), and one `<tool_call>` block holding every call. That per-key closer needs Gufo's `TaggedArguments` keyed closers (gufo-org/gufo#2016), so this needs Gufo 0.43.0 or later (the closers landed at extension API 0.3.97; 0.42.0 is 0.3.92).
 
-Two limits come from Gufo, and the client sees both:
+Three limits come from Gufo, and the client sees all of them:
 
 - An array of objects can come back empty. The template teaches the model to write nested values as XML, but Gufo's value syntax has no XML spelling, so the grammar admits only JSON inside the parameter's tags, and the model sometimes closes the array at once: a client gets `"attendees": []` for a two-person meeting (3 of 5 runs on 0.43.0), or `"edits": []` from Pi's `edit` tool (8 of 9 calls in one session; Pi rejects the call and the model usually rewrites the file with `write`). Objects and arrays of numbers came back right in every run. The parser reads both spellings.
+- A string whose whole text is valid JSON is read as JSON, and Gufo then drops the call: writing a `.json` file through a `content` string, or a string parameter that is just `true`, fails (the client gets no call; with `tool_choice` naming the tool, an HTTP 502). The native format has no type marker, and the dialect's parser gets no tool schemas from Gufo, so it can't tell that string from an object. Text that only starts with a bracket or a brace (an INI file's `[section]`) reaches the parameter as a string.
 - A number comes back as a string: `{"days": "3"}` for an integer parameter. The native format writes numbers with no type marker, the dialect's parser gets no tool schemas from Gufo, and Gufo converts a string only when the schema's `const`/`enum` lists it. Pi converts such strings back for its own tools; a strict client may not.
 
 Two limits of the native format, both inherited from the template. `true` and `false` are the only scalars it writes through `tojson`, so a parameter reads back as a JSON boolean and a string parameter whose whole value is the word `true` reads back as one too; every other value is text, and Gufo takes the JSON reading when the schema's `const`/`enum` lists it. And the grammar admits no text after a call: tagged arguments end the output, as for DeepSeek and Qwen.
@@ -148,7 +149,7 @@ What it checks:
 
 ## Releases
 
-- 0.2.1 (2026-12-18): tool calls work on Gufo 0.43.0, and the manifest asks for its extension API (0.3.111). Several calls in one block come back as separate calls (they came back as one); the grammar lets the model write a second call (it had to close the block); and a streamed call no longer leaks the closer into its arguments or ends with an unsafe-stream error. Needs Gufo 0.43.0 or later.
+- 0.2.1 (2026-12-18): tool calls work on Gufo 0.43.0. Several calls in one block come back as separate calls (they came back as one); the grammar lets the model write a second call (it had to close the block); a streamed call no longer leaks the closer into its arguments or ends with an unsafe-stream error; a reply cut by the token limit during a second call keeps the first one, as it was streamed; and a string argument that starts with a bracket or a brace but isn't JSON (an INI file) no longer makes Gufo drop the call. The manifest asks for extension API 0.3.111 (Gufo 0.43.0): the code needs only 0.3.97, but 0.43.0 is the Gufo I tested it on, and no release has the APIs in between. Needs Gufo 0.43.0 or later.
 - 0.2.0 (2026-12-15): MiniMax's own tool-call syntax, registered as a Gufo tool dialect; needs a Gufo built from main after gufo-org/gufo#2016 (extension API 0.3.97).
 - 0.1.1 (2026-12-15): the reviewer's non-blocking notes. The model sources are pinned and `models.lock.json` records every file's size and SHA-256; the vendored ggml's settings stay out of the CMake cache, so a second extension keeps its own; the diagnostics variables are compiled out of the module; and a ggml assert no longer forks `gdb` into the server.
 - 0.1.0 (2026-12-13): first release.
