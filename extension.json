@@ -2,7 +2,7 @@
   "schema": 1,
   "name": "minimax_m31",
   "version": "0.2.1",
-  "api_version": ">= 0.3.97",
+  "api_version": ">= 0.3.111",
   "entry": "minimax_m31_register",
   "registration_target": "gufo_minimax_m31",
   "depends": [],

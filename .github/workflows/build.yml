@@ -6,8 +6,8 @@ name: build
 # CMake or API-version regression before a human builds it.
 #
 # GUFO_RUNTIME is the Gufo the module is built against. This repo's extension.json floor is
-# 0.3.97 (gufo-org/gufo#2016); 0.43.0 is the first release that carries it (0.3.111), while
-# 0.42.0 (0.3.92) and 0.41.0 (0.3.76) refuse a manifest at that floor.
+# 0.3.111, Gufo 0.43.0's extension API: the first release with gufo-org/gufo#2016's keyed tag
+# closers, and the one the tool-call fix was tested on.
 #
 # The image runs as its own uid 1000, while a runner's user is 1001, so `--userns=keep-id`
 # would map a uid the container process is not: CMake then cannot write the build directory.

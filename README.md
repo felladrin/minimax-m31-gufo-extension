@@ -8,7 +8,9 @@ Files with NVFP4 experts load too (`UD-IQ3_S` has them in three layers, each wit
 
 Status: 0.2.1, experimental. Text, images and tool calls. Maintainer: [@felladrin](https://github.com/felladrin).
 
-Supported: Linux on Strix Halo (gfx1151). Every number below was measured on Gufo 0.41.0 (extension API 0.3.76); since 0.2.0 it needs Gufo 0.43.0 or later (extension API 0.3.97), because the native tool dialect uses the keyed tag closers of gufo-org/gufo#2016, so 0.41.0 and 0.42.0 (API 0.3.92) don't build it. On 0.42.0 prefill was 2.5 % slower than on 0.41.0 in the same session. (Decode speed varies too much between runs of this model to compare the two.)
+Requires Gufo 0.43.0 or later.
+
+Supported: Linux on Strix Halo (gfx1151). Every number below was measured on Gufo 0.41.0 (extension API 0.3.76); since 0.2.0 it needs Gufo 0.43.0 or later (extension API 0.3.111), because the native tool dialect uses the keyed tag closers of gufo-org/gufo#2016, which 0.43.0 is the first release to carry, so 0.41.0 and 0.42.0 (API 0.3.92) don't build it. On 0.42.0 prefill was 2.5 % slower than on 0.41.0 in the same session. (Decode speed varies too much between runs of this model to compare the two.)
 
 ## Numbers
 
@@ -146,7 +148,7 @@ What it checks:
 
 ## Releases
 
-- 0.2.1 (2026-12-18): tool calls work on Gufo 0.43.0. Several calls in one block come back as separate calls (they came back as one); the grammar lets the model write a second call (it had to close the block); and a streamed call no longer leaks the closer into its arguments or ends with an unsafe-stream error. Needs Gufo 0.43.0 or later.
+- 0.2.1 (2026-12-18): tool calls work on Gufo 0.43.0, and the manifest asks for its extension API (0.3.111). Several calls in one block come back as separate calls (they came back as one); the grammar lets the model write a second call (it had to close the block); and a streamed call no longer leaks the closer into its arguments or ends with an unsafe-stream error. Needs Gufo 0.43.0 or later.
 - 0.2.0 (2026-12-15): MiniMax's own tool-call syntax, registered as a Gufo tool dialect; needs a Gufo built from main after gufo-org/gufo#2016 (extension API 0.3.97).
 - 0.1.1 (2026-12-15): the reviewer's non-blocking notes. The model sources are pinned and `models.lock.json` records every file's size and SHA-256; the vendored ggml's settings stay out of the CMake cache, so a second extension keeps its own; the diagnostics variables are compiled out of the module; and a ggml assert no longer forks `gdb` into the server.
 - 0.1.0 (2026-12-13): first release.
