@@ -93,8 +93,9 @@ bool IsTagName(std::string_view name) {
 // cannot parse (`[section]` of an INI file), while as a string it reaches a
 // `type: string` parameter unchanged; and the host still reads a number where
 // the schema's const/enum lists one (generation_parse's read_arguments). A
-// string whose whole text is valid JSON still reads as JSON: Gufo gives the
-// scanner no tool schemas, so the two are the same bytes.
+// string that is a whole JSON object or array, or exactly true/false, still
+// reads as JSON: Gufo gives the scanner no tool schemas, so the two are the
+// same bytes.
 bool IsJsonValue(std::string_view value) {
   if (value == "true" || value == "false")
     return true;

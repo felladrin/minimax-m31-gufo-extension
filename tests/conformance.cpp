@@ -719,7 +719,8 @@ static void CheckToolDialect() {
     std::vector<std::pair<std::size_t, std::size_t>> spans;
     mm::ScanToolCalls("no tags here", Markers(), &calls, &spans, false);
     CHECK(calls.empty() && spans.empty(), "text without a marker yields nothing");
-  }  CheckStreamedReplies();
+  }
+  CheckStreamedReplies();
   CheckStringReading();
 }
 
