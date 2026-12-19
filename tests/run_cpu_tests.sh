@@ -1,6 +1,8 @@
 #!/bin/sh
 # Build and run the CPU-only checks inside gufo-runtime (SDK headers, no GPU).
 # Usage: run_cpu_tests.sh MODEL_FIRST_SHARD EXT_BUILD_DIR [VAL_DIR]
+#        run_cpu_tests.sh --dialect EXT_BUILD_DIR   (only the checks that need no weights: options and the tool
+#        dialect; CI runs this)
 #   EXT_BUILD_DIR: an SDK build of this extension (its vendored libggml-base.a and generated headers).
 #   VAL_DIR: short.tokens, mid.tokens and long.tokens, the validation prompts as llama.cpp templates and
 #   tokenizes them (proto/ref.py writes them), for tokenizer_check.
@@ -16,6 +18,11 @@ FLAGS="-std=c++20 -O2 -include $SDK/support/libstdcxx_noinline.hpp -I$E/src -I$T
 SRC="$E/src/tokenizer.cpp $E/src/chat_template.cpp $E/src/config.cpp $E/src/vision.cpp $E/third_party/llama.cpp/unicode.cpp \
   $E/third_party/llama.cpp/unicode-data.cpp"
 $CXX $FLAGS -o $W/conformance $T/conformance.cpp $SRC $E/src/text_contract.cpp $GG -fopenmp -lpthread
+if [ "$MODEL" = --dialect ]; then
+  $W/conformance --dialect
+  rm -rf $W
+  exit 0
+fi
 $W/conformance "$MODEL" "$T"
 # tokenizer_check must fail, not skip, on a token file that is not a one-user-message prompt
 $CXX $FLAGS -o $W/tokenizer_check $T/tokenizer_check.cpp $SRC $GG -fopenmp -lpthread

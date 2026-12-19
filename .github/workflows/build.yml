@@ -1,14 +1,14 @@
 name: build
 
 # Builds the extension module against Gufo's SDK image, the way `gufo extension install`
-# does: no GPU device and no model. The checks in tests/ read the 125 GiB weights and a
-# llama.cpp reference build, so they do not run here; this job is what catches a manifest,
-# CMake or API-version regression before a human builds it.
+# does: no GPU device and no model. Most checks in tests/ read the 125 GiB weights and a
+# llama.cpp reference build, so they do not run here; this job catches a manifest, CMake or
+# API-version regression before a human builds it, and runs the checks that need no weights
+# (provider options and the tool dialect, `run_cpu_tests.sh --dialect`).
 #
 # GUFO_RUNTIME is the Gufo the module is built against. This repo's extension.json floor is
-# 0.3.97 (gufo-org/gufo#2016), which no release carries: 0.42.0 is 0.3.92 and 0.41.0 is 0.3.76,
-# and both refuse a manifest at that floor. `edge` is main (0.3.102 today). Pin a release here
-# as soon as one carries 0.3.97.
+# 0.3.111, Gufo 0.43.0's extension API: the first release with gufo-org/gufo#2016's keyed tag
+# closers, and the one the tool-call fix was tested on.
 #
 # The image runs as its own uid 1000, while a runner's user is 1001, so `--userns=keep-id`
 # would map a uid the container process is not: CMake then cannot write the build directory.
@@ -21,7 +21,7 @@ on:
   workflow_dispatch:
 
 env:
-  GUFO_RUNTIME: edge
+  GUFO_RUNTIME: 0.43.0
   GUFO_EXTENSION: minimax_m31
 
 jobs:
@@ -51,6 +51,8 @@ jobs:
             -DGUFO_EXTENSION_DIRS=/src -DGUFO_EXTENSION_MODULES="$GUFO_EXTENSION"
           "$CM" --build /work/build -j "$(nproc)"
           ls -l /work/build/extension-modules/
+          # The checks that need no weights: provider options and the tool dialect.
+          sh /src/tests/run_cpu_tests.sh --dialect /work/build
           SCRIPT
           mkdir -p build/extension-modules
           podman cp gufo-build:/work/build/extension-modules/. build/extension-modules/

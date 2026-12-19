@@ -6,6 +6,7 @@
 // tests/data (regenerate with make_references.sh and make_config_expected.py).
 //
 // Usage: conformance MODEL_FIRST_SHARD.gguf TESTS_DIR
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -13,6 +14,7 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "cases.hpp"
@@ -31,10 +33,69 @@
 
 namespace mm = gufo::models::minimax_m31;
 
-// Rendering never parses JSON in these cases (no tool schemas, string
-// arguments); Gufo supplies the parser at run time.
+// Gufo supplies the JSON parser at run time (its Rust parser). Rendering never
+// parses JSON in these cases (no tool schemas, string arguments); the tool
+// dialect asks only whether a value parses, so this stand-in checks RFC 8259
+// syntax and returns an empty value, or throws as the real parser does.
+namespace {
+struct JsonSyntax {
+  std::string_view s;
+  std::size_t i = 0;
+  void Space() { while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i; }
+  bool Eat(char c) { Space(); if (i < s.size() && s[i] == c) { ++i; return true; } return false; }
+  bool Word(std::string_view w) { if (s.substr(i, w.size()) != w) return false; i += w.size(); return true; }
+  bool Digits() { const auto b = i; while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i; return i > b; }
+  bool Number() {
+    if (i < s.size() && s[i] == '-') ++i;
+    if (i < s.size() && s[i] == '0') ++i; else if (!Digits()) return false;
+    if (i < s.size() && s[i] == '.') { ++i; if (!Digits()) return false; }
+    if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+      ++i;
+      if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
+      if (!Digits()) return false;
+    }
+    return true;
+  }
+  bool String() {
+    if (i >= s.size() || s[i] != '"') return false;
+    for (++i; i < s.size(); ++i) {
+      const unsigned char c = s[i];
+      if (c == '"') { ++i; return true; }
+      if (c < 0x20) return false;
+      if (c == '\\' && ++i >= s.size()) return false;
+    }
+    return false;
+  }
+  bool Value() {
+    Space();
+    if (i >= s.size()) return false;
+    switch (s[i]) {
+      case '{':
+        ++i;
+        if (Eat('}')) return true;
+        do { Space(); if (!String() || !Eat(':') || !Value()) return false; } while (Eat(','));
+        return Eat('}');
+      case '[':
+        ++i;
+        if (Eat(']')) return true;
+        do { if (!Value()) return false; } while (Eat(','));
+        return Eat(']');
+      case '"': return String();
+      case 't': return Word("true");
+      case 'f': return Word("false");
+      case 'n': return Word("null");
+      default: return Number();
+    }
+  }
+};
+}  // namespace
 namespace gufo::json {
-Value parse(std::string_view) { throw std::runtime_error("json::parse is not linked in this test"); }
+Value parse(std::string_view text) {
+  JsonSyntax p{text};
+  if (!p.Value() || (p.Space(), p.i != text.size()))
+    throw std::runtime_error("malformed JSON");
+  return {};
+}
 }  // namespace gufo::json
 // text_contract.cpp's sampling probe reads GGUF metadata through Gufo's reader,
 // which the host provides; CheckOptions never calls it.
@@ -291,6 +352,151 @@ static void ScanCheck(const std::string& text, std::string_view name,
   CHECK(found, "scan read %s as %s", std::string(key).c_str(), std::string(value).c_str());
 }
 
+// One call as the host sees it: the closed arguments and the one still open.
+struct SeenCall {
+  std::string name;
+  std::vector<gufo::ext::ScannedToolArgument> arguments;
+  std::optional<gufo::ext::ScannedToolArgument> unfinished;
+  bool complete{false};
+  bool valid{false};
+};
+
+static bool SameArgument(const gufo::ext::ScannedToolArgument& a,
+                         const gufo::ext::ScannedToolArgument& b) {
+  return a.name == b.name && a.value == b.value && a.is_string == b.is_string;
+}
+
+// `later` only grows what `before` reported, the rule the host's streamed tool
+// deltas rely on (ext::ToolDialect): a complete call stays the same, an
+// unfinished one keeps its name and closed arguments, and its open string only
+// gets longer, open or closed.
+static bool Grows(const SeenCall& before, const SeenCall& later) {
+  if (before.complete)
+    return later.complete && later.name == before.name &&
+           later.arguments.size() == before.arguments.size() &&
+           std::equal(before.arguments.begin(), before.arguments.end(), later.arguments.begin(),
+                      SameArgument);
+  if (!before.name.empty() && later.name != before.name)
+    return false;
+  if (later.arguments.size() < before.arguments.size() ||
+      !std::equal(before.arguments.begin(), before.arguments.end(), later.arguments.begin(),
+                  SameArgument))
+    return false;
+  if (!before.unfinished)
+    return true;
+  const auto& open = *before.unfinished;
+  if (later.arguments.size() > before.arguments.size()) {
+    const auto& next = later.arguments[before.arguments.size()];
+    return next.name == open.name && next.is_string && next.value.starts_with(open.value);
+  }
+  return later.unfinished && later.unfinished->name == open.name &&
+         later.unfinished->value.starts_with(open.value);
+}
+
+static std::vector<SeenCall> Scan(std::string_view text, bool partial) {
+  std::vector<gufo::ext::ScannedToolCall> calls;
+  std::vector<std::pair<std::size_t, std::size_t>> spans;
+  mm::ScanToolCalls(text, Markers(), &calls, &spans, partial);
+  std::vector<SeenCall> seen;
+  for (auto& c : calls)
+    seen.push_back({c.name, c.arguments, c.unfinished, c.complete, c.valid});
+  return seen;
+}
+
+// Streams `reply` one byte at a time, as the host's partial parses see it, and
+// checks at every length that each parse only grows the previous one, and that
+// the final parse of that same text (the output cut there by the token limit,
+// or the whole reply) keeps every call the stream sent whole: the host forgives
+// only an unfinished call going missing after an interrupted output
+// (generation_parse's ToolDeltas::finish), anything else ends the stream with
+// an unsafe-stream error. Returns the first length that breaks a rule, or 0.
+static std::size_t StreamBreaks(const std::string& reply, std::string* why) {
+  std::vector<SeenCall> sent;
+  for (std::size_t n = 1; n <= reply.size(); ++n) {
+    const std::string_view text(reply.data(), n);
+    const auto now = Scan(text, true);
+    if (now.size() < sent.size()) {
+      *why = "a streamed parse dropped a call it had sent";
+      return n;
+    }
+    for (std::size_t i = 0; i < sent.size(); ++i)
+      if (!Grows(sent[i], now[i])) {
+        *why = "a streamed parse changed call " + std::to_string(i) + " instead of growing it";
+        return n;
+      }
+    sent = now;
+    const bool interrupted = n < reply.size();
+    const auto final_calls = Scan(text, false);
+    for (std::size_t i = 0; i < sent.size(); ++i) {
+      if (i >= final_calls.size()) {
+        if (sent[i].complete || !interrupted) {
+          *why = "the final parse lost call " + std::to_string(i) +
+                 (sent[i].complete ? ", which the stream sent whole" : "");
+          return n;
+        }
+        continue;
+      }
+      if (!final_calls[i].complete || !final_calls[i].valid || !Grows(sent[i], final_calls[i])) {
+        *why = "the final parse changed call " + std::to_string(i);
+        return n;
+      }
+    }
+  }
+  return 0;
+}
+
+// Two calls, written as the model writes them, with the values that are easy
+// to stream wrong: a closed boolean before another argument, a value holding
+// `]`, one holding `]<` (the namespace token's first bytes), and a string that
+// starts with a bracket but is not JSON.
+static void CheckStreamedReplies() {
+  const std::string ns = "]<]minimax[>[";
+  const std::string reply =
+      "Checking both. " + ns + "<tool_call>\n" + ns + "<invoke name=\"read\">" + ns + "<path>a]b.txt" +
+      ns + "</path>" + ns + "<all>true" + ns + "</all>" + ns + "<limit>3" + ns + "</limit>" + ns +
+      "</invoke>\n" + ns + "<invoke name=\"edit\">" + ns + "<old>x]<y" + ns + "</old>" + ns +
+      "<new>[section]\nkey = 1" + ns + "</new>" + ns + "</invoke>\n" + ns + "</tool_call>";
+  std::string why;
+  const std::size_t at = StreamBreaks(reply, &why);
+  CHECK(at == 0, "a two-call reply streamed byte by byte breaks at %zu of %zu bytes: %s (text ends \"%s\")",
+        at, reply.size(), why.c_str(), at ? reply.substr(at > 24 ? at - 24 : 0, at > 24 ? 24 : at).c_str() : "");
+  const auto whole = Scan(reply, false);
+  CHECK(whole.size() == 2 && whole[0].name == "read" && whole[1].name == "edit" &&
+            whole[0].arguments.size() == 3 && whole[0].arguments[0].value == "a]b.txt" &&
+            !whole[0].arguments[1].is_string && whole[0].arguments[2].value == "3" &&
+            whole[1].arguments.size() == 2 && whole[1].arguments[0].value == "x]<y" &&
+            whole[1].arguments[1].value == "[section]\nkey = 1",
+        "the whole reply reads back as both calls with their values (%zu calls)", whole.size());
+  // Cut by the token limit inside the second invoke: the first call was sent
+  // whole as soon as the second began, so the final parse keeps it.
+  const std::string cut = reply.substr(0, reply.find("x]<y") + 2);
+  const auto kept = Scan(cut, false);
+  CHECK(kept.size() == 1 && kept[0].name == "read" && kept[0].complete && kept[0].valid,
+        "a reply cut inside its second invoke keeps the first call (%zu calls)", kept.size());
+}
+
+// A value that starts with a brace or a bracket is JSON only if it parses as
+// JSON. The host checks a JSON value against the schema and drops the whole
+// call when it cannot parse it, so text like an INI file's `[section]` must
+// reach a string parameter as a string.
+static void CheckStringReading() {
+  const std::string ns = "]<]minimax[>[";
+  const auto value_of = [&](const std::string& value) {
+    const auto calls = Scan(ns + "<tool_call>\n" + ns + "<invoke name=\"write\">" + ns + "<content>" +
+                                value + ns + "</content>" + ns + "</invoke>\n" + ns + "</tool_call>",
+                            false);
+    return calls.size() == 1 && calls[0].arguments.size() == 1
+               ? std::optional<bool>(calls[0].arguments[0].is_string)
+               : std::nullopt;
+  };
+  for (const std::string text : {"[section]\nkey = 1", "[1, 2][0]", "{not json", "[", "{\"a\": 1} trailing"})
+    CHECK(value_of(text) == std::optional<bool>(true), "\"%s\" reads as a string", text.c_str());
+  // Valid JSON stays JSON: an object or array parameter needs it, and without
+  // the tool schemas the scanner cannot tell a string that holds JSON apart.
+  for (const std::string text : {"[1, 2]", "{\"a\": 1}", "[{\"oldText\": \"x\", \"newText\": \"y\"}]", "true"})
+    CHECK(value_of(text) == std::optional<bool>(false), "\"%s\" reads as JSON", text.c_str());
+}
+
 // MiniMax's own tool-call dialect: the grammar's bytes, and the parser the host
 // runs over the model's output.
 static void CheckToolDialect() {
@@ -300,9 +506,17 @@ static void CheckToolDialect() {
   CHECK(syntax.name_prefix == "\n" + ns + "<invoke name=\"" &&
             syntax.name_suffix == "\">",
         "grammar opens the invoke");
-  CHECK(syntax.close == ns + "</invoke>\n" && syntax.block_close == ns + "</tool_call>",
+  CHECK(syntax.close == ns + "</invoke>" && syntax.block_close == "\n" + ns + "</tool_call>",
         "grammar closes the invoke and the block");
-  CHECK(syntax.call_separator.empty(), "no call separator: every invoke ends in a newline");
+  CHECK(syntax.call_separator.empty(),
+        "no call separator: the next invoke's newline is its name_prefix's");
+  // Two calls render as the template does: one newline between the invokes.
+  CHECK(syntax.open + syntax.name_prefix + "a" + syntax.name_suffix + syntax.close +
+                syntax.call_separator + syntax.name_prefix + "b" + syntax.name_suffix +
+                syntax.close + syntax.block_close ==
+            ns + "<tool_call>\n" + ns + "<invoke name=\"a\">" + ns + "</invoke>\n" + ns +
+                "<invoke name=\"b\">" + ns + "</invoke>\n" + ns + "</tool_call>",
+        "two calls are spelled as the template renders them");
   CHECK(syntax.reasoning_header, "a call header ends the reasoning phase");
   const auto& tags = *syntax.tagged;
   CHECK(tags.parameter_open == ns + "<", "grammar opens a parameter");
@@ -325,10 +539,27 @@ static void CheckToolDialect() {
   ScanCheck(
             "before ]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"get_weather\">]<]minimax[>[<city>Recife]<]minimax[>[</city>]<]minimax[>[<unit>c]<]minimax[>[</unit>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call> tail",
             "get_weather", "city", "Recife");
-  // Two calls in one block, and a boolean the host reads as JSON.
-  ScanCheck(
-            "]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"a\">]<]minimax[>[<x>1]<]minimax[>[</x>]<]minimax[>[</invoke>\n]<]minimax[>[<invoke name=\"b\">]<]minimax[>[<y>true]<]minimax[>[</y>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>",
-            "b", "y", "true", false);
+  // Two calls in one block are two calls, each with its own arguments (the host
+  // takes one ScannedToolCall per call), and a boolean the host reads as JSON.
+  {
+    std::vector<gufo::ext::ScannedToolCall> calls;
+    std::vector<std::pair<std::size_t, std::size_t>> spans;
+    mm::ScanToolCalls(
+        "]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"a\">]<]minimax[>[<x>1]<]minimax[>[</x>"
+        "]<]minimax[>[</invoke>\n]<]minimax[>[<invoke name=\"b\">]<]minimax[>[<y>true]<]minimax[>[</y>"
+        "]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>",
+        Markers(), &calls, &spans, false);
+    CHECK(calls.size() == 2, "two invokes in one block make %zu call(s) (expected 2)", calls.size());
+    CHECK(calls.size() == 2 && calls[0].name == "a" && calls[0].valid && calls[0].complete &&
+              calls[0].arguments.size() == 1 && calls[0].arguments[0].name == "x" &&
+              calls[0].arguments[0].value == "1" && calls[0].arguments[0].is_string,
+          "the first call keeps its own argument");
+    CHECK(calls.size() == 2 && calls[1].name == "b" && calls[1].valid && calls[1].complete &&
+              calls[1].arguments.size() == 1 && calls[1].arguments[0].name == "y" &&
+              calls[1].arguments[0].value == "true" && !calls[1].arguments[0].is_string,
+          "the second call keeps its own argument, a boolean");
+    CHECK(spans.size() == 1, "one span for the block (%zu)", spans.size());
+  }
   // Nested values: the template's to_xml, which the depth count keeps inside.
   ScanCheck(
             "]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"a\">]<]minimax[>[<p>]<]minimax[>[<item>]<]minimax[>[<k>v]<]minimax[>[</k>]<]minimax[>[</item>]<]minimax[>[</p>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>",
@@ -425,6 +656,63 @@ static void CheckToolDialect() {
           "a mismatched closer inside a value makes %zu call(s), valid=%d (expected 1, 0)",
           calls.size(), calls.empty() ? -1 : int(calls[0].valid));
   }
+  // Streaming, chunk by chunk: a streamed parse may only grow what it already
+  // reported, so the text a parameter's closer starts with never streams as
+  // part of the value, and a chunk that stops inside a tag is unfinished, never
+  // malformed. MiniMax writes the namespace token as one token, so a chunk
+  // boundary right after it is the common case.
+  {
+    const std::string head =
+        "]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"get_weather\">]<]minimax[>[<city>Recife";
+    for (const std::string tail : {"", "]<]min", "]<]minimax[>[", "]<]minimax[>[<", "]<]minimax[>[</",
+                                   "]<]minimax[>[</cit", "]<]minimax[>[</city"}) {
+      std::vector<gufo::ext::ScannedToolCall> calls;
+      std::vector<std::pair<std::size_t, std::size_t>> spans;
+      mm::ScanToolCalls(head + tail, Markers(), &calls, &spans, true);
+      CHECK(calls.size() == 1 && calls[0].valid && !calls[0].complete && calls[0].unfinished &&
+                calls[0].unfinished->name == "city" && calls[0].unfinished->value == "Recife",
+            "a value cut before its closer (+\"%s\") streams as Recife (got %s)", tail.c_str(),
+            calls.size() == 1 && calls[0].unfinished ? calls[0].unfinished->value.c_str() : "none");
+    }
+    // Cut inside the next key's tag, inside the invoke's closer, and inside the
+    // block's closer: still unfinished, with the closed argument.
+    for (const std::string tail :
+         {"]<]minimax[>[</city>]<]minimax[>[<un", "]<]minimax[>[</city>]<]minimax[>[</inv",
+          "]<]minimax[>[</city>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_c"}) {
+      std::vector<gufo::ext::ScannedToolCall> calls;
+      std::vector<std::pair<std::size_t, std::size_t>> spans;
+      mm::ScanToolCalls(head + tail, Markers(), &calls, &spans, true);
+      CHECK(calls.size() == 1 && calls[0].valid && !calls[0].complete &&
+                calls[0].name == "get_weather" && calls[0].arguments.size() == 1 &&
+                calls[0].arguments[0].value == "Recife",
+            "a chunk cut inside a tag (+\"%s\") streams one unfinished call (%zu, valid=%d)",
+            tail.c_str(), calls.size(), calls.empty() ? -1 : int(calls[0].valid));
+      CHECK(spans.empty(), "a cut block has no span");
+    }
+    // A second invoke still open: the first call is whole, the second streams.
+    {
+      std::vector<gufo::ext::ScannedToolCall> calls;
+      std::vector<std::pair<std::size_t, std::size_t>> spans;
+      mm::ScanToolCalls(head + "]<]minimax[>[</city>]<]minimax[>[</invoke>\n]<]minimax[>[<invoke name=\"get_time\">"
+                               "]<]minimax[>[<city>Lis",
+                        Markers(), &calls, &spans, true);
+      CHECK(calls.size() == 2 && calls[0].name == "get_weather" && calls[0].complete &&
+                calls[0].valid && calls[1].name == "get_time" && !calls[1].complete &&
+                calls[1].unfinished && calls[1].unfinished->value == "Lis",
+            "a block cut in its second invoke streams the first whole and the second open (%zu)",
+            calls.size());
+    }
+    // A value that will read as JSON (a container or a boolean) does not stream
+    // as a string: the final parse would not grow it.
+    for (const std::string value : {"[", "[{\"a\":", "{", "t", "tru", "fals"}) {
+      std::vector<gufo::ext::ScannedToolCall> calls;
+      std::vector<std::pair<std::size_t, std::size_t>> spans;
+      mm::ScanToolCalls("]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"a\">]<]minimax[>[<p>" + value,
+                        Markers(), &calls, &spans, true);
+      CHECK(calls.size() == 1 && !calls[0].unfinished,
+            "a value that may read as JSON (%s) is held back", value.c_str());
+    }
+  }
   // Text without a marker is content.
   {
     std::vector<gufo::ext::ScannedToolCall> calls;
@@ -432,6 +720,8 @@ static void CheckToolDialect() {
     mm::ScanToolCalls("no tags here", Markers(), &calls, &spans, false);
     CHECK(calls.empty() && spans.empty(), "text without a marker yields nothing");
   }
+  CheckStreamedReplies();
+  CheckStringReading();
 }
 
 static void CheckTemplate(const mm::Tokenizer& tok, const std::string& dir) {
@@ -643,11 +933,20 @@ static void CheckOptions() {
 }
 
 int main(int argc, char** argv) {
-  if (argc != 3) {
-    std::fprintf(stderr, "usage: conformance MODEL_FIRST_SHARD TESTS_DIR\n");
+  // `--dialect`: only the checks that need no weights (options and the tool
+  // dialect), which CI runs.
+  const bool dialect_only = argc == 2 && std::string_view(argv[1]) == "--dialect";
+  if (argc != 3 && !dialect_only) {
+    std::fprintf(stderr, "usage: conformance MODEL_FIRST_SHARD TESTS_DIR | conformance --dialect\n");
     return 2;
   }
   try {
+    CheckOptions();
+    CheckToolDialect();
+    if (dialect_only) {
+      std::printf("%s: %d checks, %d failed\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
+      return g_failures ? 1 : 0;
+    }
     Model model;
     OpenModel(argv[1], model);
     const auto tok = LoadTokenizer(model.shards[0]);
@@ -655,8 +954,6 @@ int main(int argc, char** argv) {
     CheckTokenizer(*tok, argv[2]);
     CheckTemplate(*tok, argv[2]);
     CheckImages(*tok);
-    CheckOptions();
-    CheckToolDialect();
   } catch (const std::exception& e) {
     std::printf("FAIL: %s\n", e.what());
     return 1;
