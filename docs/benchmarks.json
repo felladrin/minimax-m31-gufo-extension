@@ -1,0 +1,269 @@
+{
+  "schema": "gufo-benchmarks/2",
+  "model": {
+    "id": "minimax-m3.1-flash",
+    "name": "MiniMax-M3.1-Flash UD-IQ2_XXS",
+    "category": "llm",
+    "summary": "MiniMax-M3.1-Flash (427B MoE, 4 of 128 experts active per layer, MiniMax Sparse Attention), served by the minimax_m31 extension from the unsloth UD-IQ2_XXS GGUF, with the routed experts streamed from the file into a 40 GiB GPU expert cache (the default). Measured with thinking off and greedy decoding, at depth 0 (see the single-ar suite).",
+    "variants": {
+      "default": {
+        "label": "UD-IQ2_XXS"
+      }
+    },
+    "max_context": 1048576,
+    "format": "unsloth UD-IQ2_XXS GGUF"
+  },
+  "hosts": {
+    "41cf9f11bbcad851e6c718dcdf59731b9258663698d455488ec2e74bf0c43f3c": {
+      "cppStandard": "C++20",
+      "cpuArchitecture": "x86_64",
+      "cpuLogicalCores": 32,
+      "cpuModel": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+      "cpuPhysicalCores": 16,
+      "cxxCompiler": "GCC 16.2.0",
+      "gpuArchitecture": "gfx1151",
+      "gpuComputeUnits": 40,
+      "gpuDriver": "amdgpu",
+      "gpuName": "AMD Radeon 8060S Graphics",
+      "gpuPciId": "1002:1586",
+      "kernelRelease": "7.4.0-070400rc7-generic",
+      "memoryTotalBytes": 132566884352,
+      "memoryType": "LPDDR5X (Unified)",
+      "rocmVersion": "10.1.0",
+      "schemaVersion": "1.0.0",
+      "platform": "Strix Halo"
+    }
+  },
+  "engines": {
+    "gufo": {
+      "name": "Gufo",
+      "role": "subject"
+    },
+    "llama.cpp": {
+      "name": "llama.cpp",
+      "role": "reference",
+      "homepage": "https://github.com/ggml-org/llama.cpp"
+    }
+  },
+  "runs": {
+    "gufo-2026-12-29-3b440f24-single-ar": {
+      "engine": "gufo",
+      "version": "3b440f2445c2901626220821dc0f0ebb7b6a52c1",
+      "dirty": false,
+      "build": "nix-release",
+      "date": "2026-12-29",
+      "host": "41cf9f11bbcad851e6c718dcdf59731b9258663698d455488ec2e74bf0c43f3c",
+      "command": [
+        "gufo-045-mm.sh",
+        "serve",
+        "--port",
+        "55085",
+        "--sessions",
+        "1",
+        "llm",
+        "--model",
+        "MiniMax-M3.1-Flash-UD-IQ2_XXS-00001-of-00004.gguf",
+        "--context",
+        "36864",
+        "--served-model-name",
+        "bench",
+        "--think",
+        "off",
+        "--max-pending-per-client",
+        "8"
+      ],
+      "extension": {
+        "name": "minimax_m31",
+        "version": "1.0.0",
+        "revision": "d01f4d30ff919c683e65633643ad502a76886904"
+      },
+      "notes": [
+        "pp2048/tg128; depth is a cached conversation prefix of synthetic text, one text cut at every depth (8-token reply); measured turn task is recorded per row; tolerance max(32, 0.500%) on cache_n and prompt_n; actual counts per sample in rows",
+        "synthetic text: 1.127 tokens/word, template overhead 192 tokens",
+        "warm-up: 1 discarded request(s) of the timed shape at each depth before its 1 timed repetition(s)",
+        "not measured, d4096: depth 4096: cached prefix outside tolerance after 4 attempts",
+        "not measured, d8192: depth 8192: cached prefix outside tolerance after 4 attempts",
+        "not measured, d16384: depth 16384: cached prefix outside tolerance after 4 attempts",
+        "not measured, d32768: depth 32768: cached prefix outside tolerance after 4 attempts"
+      ]
+    }
+  },
+  "suites": [
+    {
+      "id": "single-ar",
+      "title": "Single user, autoregressive",
+      "fixed": {
+        "prompt_tokens": 2048,
+        "output_tokens": 128,
+        "concurrency": 1,
+        "mode": "ar"
+      },
+      "axes": [
+        "depth"
+      ],
+      "metrics": [
+        "prefill_tok_s",
+        "decode_tok_s"
+      ],
+      "compare": "llama.cpp",
+      "results": [
+        {
+          "engine": "gufo",
+          "params": {
+            "depth": 0
+          },
+          "status": "measured",
+          "run": "gufo-2026-12-29-3b440f24-single-ar",
+          "metrics": {
+            "prefill_tok_s": {
+              "value": 160.76,
+              "sd": null,
+              "n": 1
+            },
+            "decode_tok_s": {
+              "value": 6.77,
+              "sd": null,
+              "n": 1
+            }
+          }
+        },
+        {
+          "engine": "gufo",
+          "params": {
+            "depth": 4096
+          },
+          "status": "todo"
+        },
+        {
+          "engine": "gufo",
+          "params": {
+            "depth": 8192
+          },
+          "status": "todo"
+        },
+        {
+          "engine": "gufo",
+          "params": {
+            "depth": 16384
+          },
+          "status": "todo"
+        },
+        {
+          "engine": "gufo",
+          "params": {
+            "depth": 32768
+          },
+          "status": "todo"
+        }
+      ],
+      "description": "Measured at depth 0 only. At deeper depths model-bench takes the template's whole overhead (192 tokens: the system and developer turns MiniMax's template writes into every prompt) off the measured turn, though those turns are already in the cached prefix, so the turn came out at about 1,860 tokens, outside its 32-token tolerance, in all 4 attempts at each depth."
+    },
+    {
+      "id": "loading",
+      "title": "Loading time",
+      "fixed": {},
+      "axes": [
+        "model_variant"
+      ],
+      "metrics": [
+        "load_ready_s"
+      ],
+      "description": "Not measured: a cold load needs root to drop the page cache.",
+      "results": [
+        {
+          "engine": "gufo",
+          "params": {
+            "model_variant": "default"
+          },
+          "status": "todo"
+        }
+      ]
+    },
+    {
+      "id": "memory",
+      "title": "Memory occupation",
+      "fixed": {
+        "context": 36864,
+        "mode": "ar",
+        "concurrency": 1
+      },
+      "axes": [
+        "workload"
+      ],
+      "metrics": [
+        "peak_device_memory_bytes"
+      ],
+      "description": "Not measured here: model-bench reads device memory through the HIP library of a host Gufo binary, and this Gufo ran in a container.",
+      "results": [
+        {
+          "engine": "gufo",
+          "params": {
+            "workload": "pp2048 + tg128"
+          },
+          "status": "todo"
+        },
+        {
+          "engine": "gufo",
+          "params": {
+            "workload": "16K prefix, pp4096 + tg128"
+          },
+          "status": "todo"
+        }
+      ]
+    },
+    {
+      "id": "multi-ar",
+      "title": "Multiple users, autoregressive",
+      "description": "Not measured: the extension has only been tested with one session (--sessions 1).",
+      "fixed": {
+        "prompt_tokens": 2048,
+        "output_tokens": 128,
+        "context": 4096,
+        "mode": "ar"
+      },
+      "axes": [
+        "concurrency"
+      ],
+      "metrics": [
+        "aggregate_decode_tok_s"
+      ],
+      "results": [
+        {
+          "engine": "gufo",
+          "params": {
+            "concurrency": 1
+          },
+          "status": "todo"
+        },
+        {
+          "engine": "gufo",
+          "params": {
+            "concurrency": 2
+          },
+          "status": "todo"
+        },
+        {
+          "engine": "gufo",
+          "params": {
+            "concurrency": 4
+          },
+          "status": "todo"
+        },
+        {
+          "engine": "gufo",
+          "params": {
+            "concurrency": 6
+          },
+          "status": "todo"
+        },
+        {
+          "engine": "gufo",
+          "params": {
+            "concurrency": 8
+          },
+          "status": "todo"
+        }
+      ]
+    }
+  ]
+}
