@@ -6,13 +6,13 @@ It reads the [unsloth/MiniMax-M3.1-Flash-GGUF](https://huggingface.co/unsloth/Mi
 
 Files with NVFP4 experts load too (`UD-IQ3_S` has them in three layers, each with a per-expert `.scale` tensor), but all the numbers below are from `UD-IQ2_XXS`.
 
-Status: 0.2.1, experimental. Text, images and tool calls. Maintainer: [@felladrin](https://github.com/felladrin).
+Status: 1.0.0. Text, images and tool calls. Maintainer: [@felladrin](https://github.com/felladrin).
 
-Requires Gufo 0.43.0 or later. From Gufo 0.44.0, tool arguments come back with the types in the tool's schema.
+Requires Gufo 0.43.0, 0.44.0 or 0.45.0 (extension API 0.3.111 to 0.3.138). A later Gufo needs a new release. From Gufo 0.44.0, tool arguments come back with the types in the tool's schema.
 
 Supported: Linux on Strix Halo (gfx1151). Every number below was measured on Gufo 0.41.0 (extension API 0.3.76); the native tool dialect (since 0.2.0) uses the keyed tag closers of gufo-org/gufo#2016, so 0.41.0 and 0.42.0 (API 0.3.92) don't build it. 0.2.0 needed a Gufo built from main after that PR; 0.2.1 requires Gufo 0.43.0 (extension API 0.3.111), the first release with it. On 0.42.0 prefill was 2.5 % slower than on 0.41.0 in the same session. (Decode speed varies too much between runs of this model to compare the two.)
 
-0.2.1 also runs unchanged on Gufo 0.44.0 and 0.45.0 (rebuilt from the same source). On 0.44.0 it passed the CPU checks (252), the dialect checks (89) and 14 of 14 tool-call checks (2026-12-20). There, the 25,773-token prompt below ran at 159.09 tok/s prefill and 3.60 tok/s decode (mean of two fresh loads). That's inside the spread of 0.43.0's runs. On 0.45.0 (2026-12-25), over 12 runs, prefill was 5.1 % slower than on 0.44.0 and decode 0.1 % slower. Output, tools and images passed. But on a single version, prefill moved between 129 and 184 tok/s and decode between 2.5 and 4.0, so that difference isn't settled. I serve it on 0.44.0.
+The code of 0.2.1, which 1.0.0 keeps, also runs unchanged on Gufo 0.44.0 and 0.45.0 (rebuilt from the same source). On 0.44.0 it passed the CPU checks (252), the dialect checks (89) and 14 of 14 tool-call checks (2026-12-20). There, the 25,773-token prompt below ran at 159.09 tok/s prefill and 3.60 tok/s decode (mean of two fresh loads). That's inside the spread of 0.43.0's runs. On 0.45.0 (2026-12-25), over 12 runs, prefill was 5.1 % slower than on 0.44.0 and decode 0.1 % slower. Output, tools and images passed. But on a single version, prefill moved between 129 and 184 tok/s and decode between 2.5 and 4.0, so that difference isn't settled. I serve it on 0.44.0.
 
 ## Numbers
 
@@ -26,6 +26,10 @@ Same machine (Strix Halo, gfx1151, 128 GB), same GGUF, a 25,773-token prompt and
 | llama.cpp Vulkan b13146, `-ncmoe 40 -np 1` | 56.23 | 4.88 |
 
 Peak GPU memory (GTT) during the Gufo run was 63,725 MiB.
+
+[`docs/benchmarks.json`](docs/benchmarks.json) has the numbers of Gufo's `model-bench` for 1.0.0 on Gufo 0.45.0 (thinking off, greedy decoding, a 36,864-token context and the default 40 GiB expert cache): a 2,048-token prompt and 128 generated tokens ran at 160.76 tok/s prefill and 6.77 tok/s decode, in one run.
+
+It has no deeper depths: there, `model-bench` cut each new turn by the template's 192 tokens of system and developer turns, which were already in the cached prefix, so every turn missed its tolerance. Loading time, memory and several users aren't in it either (a cold load needs root, `model-bench` reads memory through a Gufo binary on the host, and the extension has only been tested with one session).
 
 Short prompts are slow, though: a prompt of a few hundred tokens already routes to most experts of every layer, and the ones that aren't in the GPU cache are read from the GGUF. So, prompts of 228 to 384 tokens took about 12 s each (24 s for the first prompt after loading).
 
@@ -153,6 +157,7 @@ What it checks:
 
 ## Releases
 
+- 1.0.0 (2026-12-28): the code of 0.2.1. The manifest now bounds the extension API below 0.3.139 (Gufo 0.45.0 is 0.3.138), so a later Gufo needs a new release, and [`docs/benchmarks.json`](docs/benchmarks.json) has `model-bench`'s numbers on Gufo 0.45.0 (depth 0 only).
 - 0.2.1 (2026-12-18): tool calls work on Gufo 0.43.0. Several calls in one block come back as separate calls (they came back as one); the grammar lets the model write a second call (it had to close the block); a streamed call no longer leaks the closer into its arguments or ends with an unsafe-stream error; a reply cut by the token limit during a second call keeps the first one, as it was streamed; and a string argument that starts with a bracket or a brace but isn't JSON (an INI file) no longer makes Gufo drop the call. The manifest asks for extension API 0.3.111 (Gufo 0.43.0): the code needs only 0.3.97, but 0.43.0 is the Gufo I tested it on, and no release has the APIs in between. Needs Gufo 0.43.0 or later.
 - 0.2.0 (2026-12-15): MiniMax's own tool-call syntax, registered as a Gufo tool dialect; needs a Gufo built from main after gufo-org/gufo#2016 (extension API 0.3.97).
 - 0.1.1 (2026-12-15): the reviewer's non-blocking notes. The model sources are pinned and `models.lock.json` records every file's size and SHA-256; the vendored ggml's settings stay out of the CMake cache, so a second extension keeps its own; the diagnostics variables are compiled out of the module; and a ggml assert no longer forks `gdb` into the server.
