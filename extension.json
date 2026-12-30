@@ -19,6 +19,9 @@
       "model_ids": [
         "MiniMax-M3.1-Flash"
       ],
+      "speculative": [
+        "dspark"
+      ],
       "target": "gufo_minimax_m31_text",
       "entry": "minimax_m31_provider_register"
     }
@@ -52,6 +55,18 @@
           },
           "include": [
             "mmproj-BF16.gguf"
+          ]
+        },
+        {
+          "role": "dspark",
+          "option": "--dspark-model",
+          "install": "optional",
+          "source": {
+            "hf": "unsloth/MiniMax-M3.1-Flash-GGUF",
+            "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a"
+          },
+          "include": [
+            "dspark-MiniMax-M3.1-Flash-Q8_0.gguf"
           ]
         }
       ]
