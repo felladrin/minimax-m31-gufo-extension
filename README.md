@@ -8,7 +8,7 @@ Status: 2.0.0. Text, images and tool calls. Maintainer: [@felladrin](https://git
 
 Requires Gufo 0.45.0 (extension API 0.3.138). A later Gufo needs a new release. Supported: Linux on Strix Halo (gfx1151).
 
-Up to 1.0.0, the extension listed unsloth's full `UD-IQ2_XXS` (125.7 GiB). 2.0.0 lists only the pruned file, and every number below comes from it. On 9 test prompts (greedy, thinking off), the pruned file matched the full model on English facts, code, logic and a tool call. In Portuguese and Chinese it did worse: it mixed English words into the answers, repeated characters in Chinese and got a date wrong.
+Up to 1.0.0, the extension listed unsloth's full `UD-IQ2_XXS` (125.7 GiB). 2.0.0 lists only the pruned file, and the numbers below come from it, except in [Full GGUFs](#full-ggufs). On 9 test prompts (greedy, thinking off), the pruned file matched the full model on English facts, code, logic and a tool call. In Portuguese and Chinese it did worse: it mixed English words into the answers, repeated characters in Chinese and got a date wrong.
 
 ## Numbers
 
@@ -24,6 +24,24 @@ The conversation starts with a 6,987-token prompt. Each turn adds 3,438 to 5,331
 Output stays close to 1.0.0. On three code prompts (20,000, 50,000 and 78,000 characters), the first-token KL divergence was at most 1.14e-04, and the 48 greedy tokens matched for the first 36, 19 and 28. It isn't bit-identical: the new prefill passes and kernels add in a different order.
 
 [`docs/benchmarks.json`](docs/benchmarks.json) has the numbers of Gufo's `model-bench` for 2.0.0 (thinking off, greedy decoding, a 36,864-token context and the default 40 GiB expert cache), one run per depth. A 2,048-token prompt with 128 tokens out ran at 395.14 tok/s prefill and 11.42 tok/s decode with nothing cached, and at 358.37 and 11.39 tok/s behind 32,768 cached tokens. With the DSpark drafter, decode was 1.08x to 1.31x faster (12.48 to 14.95 tok/s). The gain changes from run to run: an earlier run of the same code got 1.00x to 1.19x, because the width policy decides from the drafter's confidence and the costs it measures. Loading time, memory and several users aren't in it: a cold load needs root, `model-bench` reads memory through a Gufo binary on the host, and the extension has only been tested with one session.
+
+### Full GGUFs
+
+2.0.0 also serves unsloth's full files (all 128 experts): pass the first shard to `--model`. But on this machine they're much slower. Both are bigger than its 123.46 GiB of RAM (UD-IQ2_XXS is 125.68 GiB, and UD-IQ3_S 163.40 GiB), so the experts that neither the expert cache nor the page cache holds are read from the NVMe.
+
+`model-bench` with the settings above (a 2,048-token prompt, 128 tokens out, the default 40 GiB expert cache, one run per depth), prefill / decode in tok/s:
+
+| Cached tokens | Pruned | UD-IQ2_XXS | UD-IQ3_S |
+| --- | --- | --- | --- |
+| 0 | 395.14 / 11.42 | 161.98 / 8.84 | 113.36 / 4.55 |
+| 4,096 | 381.61 / 11.72 | 145.22 / 9.04 | 111.89 / 3.37 |
+| 8,192 | 367.65 / 11.51 | 175.18 / 7.67 | 96.15 / 2.48 |
+| 16,384 | 361.53 / 11.54 | 49.11 / 3.06 | 89.57 / 2.79 |
+| 32,768 | 358.37 / 11.39 | 183.14 / 6.19 | 107.76 / 2.58 |
+
+Right after a load they're slower still: on 9 short prompts, the median decode was 2.86 tok/s for UD-IQ2_XXS and 2.39 for UD-IQ3_S, against 10.3 for the pruned file.
+
+A bigger expert cache doesn't help. At 52 GiB, UD-IQ2_XXS got slower prefill at all four depths up to 16,384 (29.17 tok/s behind 4,096 tokens) and slower decode at three of them, and the median page cache fell from 36.3 GB to 7.5 GB.
 
 ## Install
 
