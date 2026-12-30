@@ -4,7 +4,7 @@
     "id": "minimax-m3.1-flash-pruned-285b",
     "name": "MiniMax-M3.1-Flash pruned 285B UD-IQ2_XXS",
     "category": "llm",
-    "summary": "MiniMax-M3.1-Flash with 84 of the 128 routed experts per layer (primitive-ai's pruned build, 4 active per layer, MiniMax Sparse Attention), served by the minimax_m31 extension from unsloth's UD-IQ2_XXS GGUF cut to those experts, with the routed experts streamed from the file into a 40 GiB GPU expert cache (the default). Measured with thinking off and greedy decoding.",
+    "summary": "MiniMax-M3.1-Flash with 84 of the 128 routed experts per layer (primitive-ai's pruned build, 4 active per layer, MiniMax Sparse Attention), served by the minimax_m31 extension from unsloth's UD-IQ2_XXS GGUF cut to those experts, with the routed experts streamed from the file into a 40 GiB GPU expert cache (the default). Measured with thinking off and greedy decoding, without a drafter and with MiniMax's DSpark drafter (unsloth's Q8_0).",
     "variants": {
       "default": {
         "label": "UD-IQ2_XXS"
@@ -54,10 +54,10 @@
       "date": "2026-12-30",
       "host": "41cf9f11bbcad851e6c718dcdf59731b9258663698d455488ec2e74bf0c43f3c",
       "command": [
-        "gufo-045-mm.sh",
+        "gufo-bench.sh",
         "serve",
         "--port",
-        "60117",
+        "39607",
         "--sessions",
         "1",
         "llm",
@@ -75,7 +75,48 @@
       "extension": {
         "name": "minimax_m31",
         "version": "2.0.0",
-        "revision": "853150d71a77e46e852e502a49eb11aaa5376dda"
+        "revision": "55036078faaa341facd6bc25ff9f4f7f31bc508f"
+      },
+      "notes": [
+        "pp2048/tg128; depth is a cached conversation prefix of synthetic text, one text cut at every depth (8-token reply); measured turn task is recorded per row; tolerance max(32, 0.500%) on cache_n and prompt_n; actual counts per sample in rows",
+        "synthetic text: 1.128 tokens/word, template overhead 192 tokens",
+        "warm-up: 1 discarded request(s) of the timed shape at each depth before its 1 timed repetition(s)"
+      ]
+    },
+    "gufo-2026-12-30-1738cc78-single-drafter": {
+      "engine": "gufo",
+      "version": "1738cc78d719f122eea941963bf711d19098e246",
+      "dirty": false,
+      "build": "nix-release",
+      "date": "2026-12-30",
+      "host": "41cf9f11bbcad851e6c718dcdf59731b9258663698d455488ec2e74bf0c43f3c",
+      "command": [
+        "gufo-bench.sh",
+        "serve",
+        "--port",
+        "55375",
+        "--sessions",
+        "1",
+        "llm",
+        "--model",
+        "MiniMax-M3.1-Flash-UD-IQ2_XXS-P84-00001-of-00004.gguf",
+        "--context",
+        "36864",
+        "--served-model-name",
+        "bench",
+        "--think",
+        "off",
+        "--max-pending-per-client",
+        "8",
+        "--speculative",
+        "dspark",
+        "--dspark-model",
+        "dspark-MiniMax-M3.1-Flash-Q8_0.gguf"
+      ],
+      "extension": {
+        "name": "minimax_m31",
+        "version": "2.0.0",
+        "revision": "55036078faaa341facd6bc25ff9f4f7f31bc508f"
       },
       "notes": [
         "pp2048/tg128; depth is a cached conversation prefix of synthetic text, one text cut at every depth (8-token reply); measured turn task is recorded per row; tolerance max(32, 0.500%) on cache_n and prompt_n; actual counts per sample in rows",
@@ -112,12 +153,12 @@
           "run": "gufo-2026-12-30-1738cc78-single-ar",
           "metrics": {
             "prefill_tok_s": {
-              "value": 408.31,
+              "value": 395.14,
               "sd": null,
               "n": 1
             },
             "decode_tok_s": {
-              "value": 11.2,
+              "value": 11.42,
               "sd": null,
               "n": 1
             }
@@ -132,12 +173,12 @@
           "run": "gufo-2026-12-30-1738cc78-single-ar",
           "metrics": {
             "prefill_tok_s": {
-              "value": 394.87,
+              "value": 381.61,
               "sd": null,
               "n": 1
             },
             "decode_tok_s": {
-              "value": 11.34,
+              "value": 11.72,
               "sd": null,
               "n": 1
             }
@@ -152,12 +193,12 @@
           "run": "gufo-2026-12-30-1738cc78-single-ar",
           "metrics": {
             "prefill_tok_s": {
-              "value": 382.3,
+              "value": 367.65,
               "sd": null,
               "n": 1
             },
             "decode_tok_s": {
-              "value": 11.17,
+              "value": 11.51,
               "sd": null,
               "n": 1
             }
@@ -172,12 +213,12 @@
           "run": "gufo-2026-12-30-1738cc78-single-ar",
           "metrics": {
             "prefill_tok_s": {
-              "value": 378.14,
+              "value": 361.53,
               "sd": null,
               "n": 1
             },
             "decode_tok_s": {
-              "value": 11.48,
+              "value": 11.54,
               "sd": null,
               "n": 1
             }
@@ -192,12 +233,133 @@
           "run": "gufo-2026-12-30-1738cc78-single-ar",
           "metrics": {
             "prefill_tok_s": {
-              "value": 373.04,
+              "value": 358.37,
               "sd": null,
               "n": 1
             },
             "decode_tok_s": {
-              "value": 11.3,
+              "value": 11.39,
+              "sd": null,
+              "n": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "single-drafter",
+      "title": "Single user, DSpark",
+      "fixed": {
+        "prompt_tokens": 2048,
+        "output_tokens": 128,
+        "concurrency": 1,
+        "mode": "drafter",
+        "drafter": "dspark"
+      },
+      "axes": [
+        "depth"
+      ],
+      "metrics": [
+        "prefill_tok_s",
+        "decode_tok_s"
+      ],
+      "compare": "llama.cpp",
+      "results": [
+        {
+          "engine": "gufo",
+          "params": {
+            "depth": 0
+          },
+          "status": "measured",
+          "run": "gufo-2026-12-30-1738cc78-single-drafter",
+          "metrics": {
+            "prefill_tok_s": {
+              "value": 403.48,
+              "sd": null,
+              "n": 1
+            },
+            "decode_tok_s": {
+              "value": 14.95,
+              "sd": null,
+              "n": 1
+            }
+          }
+        },
+        {
+          "engine": "gufo",
+          "params": {
+            "depth": 4096
+          },
+          "status": "measured",
+          "run": "gufo-2026-12-30-1738cc78-single-drafter",
+          "metrics": {
+            "prefill_tok_s": {
+              "value": 386.54,
+              "sd": null,
+              "n": 1
+            },
+            "decode_tok_s": {
+              "value": 13.62,
+              "sd": null,
+              "n": 1
+            }
+          }
+        },
+        {
+          "engine": "gufo",
+          "params": {
+            "depth": 8192
+          },
+          "status": "measured",
+          "run": "gufo-2026-12-30-1738cc78-single-drafter",
+          "metrics": {
+            "prefill_tok_s": {
+              "value": 368.64,
+              "sd": null,
+              "n": 1
+            },
+            "decode_tok_s": {
+              "value": 13.24,
+              "sd": null,
+              "n": 1
+            }
+          }
+        },
+        {
+          "engine": "gufo",
+          "params": {
+            "depth": 16384
+          },
+          "status": "measured",
+          "run": "gufo-2026-12-30-1738cc78-single-drafter",
+          "metrics": {
+            "prefill_tok_s": {
+              "value": 373.43,
+              "sd": null,
+              "n": 1
+            },
+            "decode_tok_s": {
+              "value": 12.48,
+              "sd": null,
+              "n": 1
+            }
+          }
+        },
+        {
+          "engine": "gufo",
+          "params": {
+            "depth": 32768
+          },
+          "status": "measured",
+          "run": "gufo-2026-12-30-1738cc78-single-drafter",
+          "metrics": {
+            "prefill_tok_s": {
+              "value": 364.68,
+              "sd": null,
+              "n": 1
+            },
+            "decode_tok_s": {
+              "value": 13.33,
               "sd": null,
               "n": 1
             }

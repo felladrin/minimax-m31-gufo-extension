@@ -50,6 +50,23 @@
             "sha256": "8aae10398d53fa7a726199877a07f04f3d371274ae4ce7a1a639af3f0d5124ca"
           }
         ]
+      },
+      "dspark": {
+        "source": {
+          "hf": "unsloth/MiniMax-M3.1-Flash-GGUF",
+          "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a"
+        },
+        "include": [
+          "dspark-MiniMax-M3.1-Flash-Q8_0.gguf"
+        ],
+        "exclude": [],
+        "files": [
+          {
+            "path": "dspark-MiniMax-M3.1-Flash-Q8_0.gguf",
+            "size": 2089384768,
+            "sha256": "60bac0eaf82aa959ce8c13d03bf875d915e60182a643010a18ff369328d65164"
+          }
+        ]
       }
     }
   }
