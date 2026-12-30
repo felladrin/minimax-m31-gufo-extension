@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "name": "minimax_m31",
-  "version": "1.0.0",
-  "api_version": ">= 0.3.111, < 0.3.139",
+  "version": "2.0.0",
+  "api_version": ">= 0.3.138, < 0.3.139",
   "entry": "minimax_m31_register",
   "registration_target": "gufo_minimax_m31",
   "depends": [],
@@ -25,53 +25,21 @@
   ],
   "models": [
     {
-      "id": "minimax-m31-iq2xxs",
+      "id": "minimax-m31-pruned-285b-iq2xxs",
       "provider": "minimax-m31",
       "license": "MiniMax Community License",
-      "description": "UD-IQ2_XXS, the quant every number in the README was measured with, plus the BF16 vision projector",
+      "description": "primitive-ai's pruned build (84 of the 128 routed experts per layer) cut from unsloth's UD-IQ2_XXS, the GGUF every number in the README was measured with, plus unsloth's BF16 vision projector",
       "components": [
         {
           "role": "weights",
           "option": "--model",
           "install": "required",
           "source": {
-            "hf": "unsloth/MiniMax-M3.1-Flash-GGUF",
-            "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a"
+            "hf": "Felladrin/gguf-MiniMax-M3.1-Flash-pruned-285B",
+            "revision": "65edd66a0aa86535b38d9f80013b621a38c09ad2"
           },
           "include": [
             "UD-IQ2_XXS/*"
-          ]
-        },
-        {
-          "role": "mmproj",
-          "option": "--mmproj",
-          "install": "default",
-          "source": {
-            "hf": "unsloth/MiniMax-M3.1-Flash-GGUF",
-            "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a"
-          },
-          "include": [
-            "mmproj-BF16.gguf"
-          ]
-        }
-      ]
-    },
-    {
-      "id": "minimax-m31-iq3s",
-      "provider": "minimax-m31",
-      "license": "MiniMax Community License",
-      "description": "UD-IQ3_S, which loads and answers but carries NVFP4 experts in three layers; not the quant the README measures",
-      "components": [
-        {
-          "role": "weights",
-          "option": "--model",
-          "install": "required",
-          "source": {
-            "hf": "unsloth/MiniMax-M3.1-Flash-GGUF",
-            "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a"
-          },
-          "include": [
-            "UD-IQ3_S/*"
           ]
         },
         {

@@ -6,7 +6,7 @@ head_dim 128
 n_rot 64
 n_ff 12288
 n_ff_exp 3072
-n_expert 128
+n_expert 84
 n_expert_used 4
 n_dense_lead 3
 n_vocab 200064

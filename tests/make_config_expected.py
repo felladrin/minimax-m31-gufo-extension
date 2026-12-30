@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Write data/hf-config-expected.txt from data/hf-config.json, the original model's config.json
-(https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash, commit ce7f4df87d2e05262f5775f373dac4772f134041),
-in the engine's names. The conformance check compares the GGUF's configuration with it."""
+"""Write data/hf-config-expected.txt from data/hf-config.json, the config.json of the pruned model this extension
+serves (https://huggingface.co/primitive-ai/MiniMax-M3.1-Flash-pruned-285B-NVFP4, commit 16b627f408548d35b44cf942593bc90aa3f377ed; it differs from
+MiniMaxAI/MiniMax-M3.1-Flash's only in num_local_experts, 84 instead of 128), in the engine's names. The conformance
+check compares the GGUF's configuration with it."""
 import json, os
 here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 t = json.load(open(os.path.join(here, "hf-config.json")))["text_config"]
