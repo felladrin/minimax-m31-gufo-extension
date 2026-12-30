@@ -577,12 +577,13 @@ static void route_to_slots(int l, const std::vector<int32_t>& ids, std::vector<i
 // staging positions behind the slots, and those the cache rule admits over a used slot are copied into it after the
 // expert graph (admit_staged), since that slot's expert may be routed in this layer too. The admission order and rule
 // are those of the earlier staging, which copied every routed expert to a staging area. `pos` receives each route's
-// position in X.vex.
+// position in X.vex, and `held` the expert at each position for this layer's expert graph (-1 where none is routed):
+// a slot taken by a later admission still holds its old expert until admit_staged.
 struct StagedAdmit {
   int slot, at;
 };
 static std::vector<StagedAdmit> fill_staging(int l, const std::vector<int32_t>& ids, int host_area,
-                                             std::vector<int32_t>& pos) {
+                                             std::vector<int32_t>& pos, std::vector<int>& held) {
   // host_area < 0: nothing was prefetched for this layer; misses are read now
   ExpertLayer& X = g_ex[l];
   std::vector<int> cnt(g_hp.n_expert, 0);
@@ -653,6 +654,9 @@ static std::vector<StagedAdmit> fill_staging(int l, const std::vector<int32_t>& 
   HIP_OK(hipDeviceSynchronize());
   pos.resize(ids.size());
   for (size_t i = 0; i < ids.size(); ++i) pos[i] = where[ids[i]];
+  held.assign(g_slots + g_nstage, -1);
+  for (int e = 0; e < g_hp.n_expert; ++e)
+    if (where[e] >= 0) held[where[e]] = e;
   return later;
 }
 
@@ -1087,9 +1091,10 @@ static ggml_tensor* sparse_attn(G& g, int l, const Step& s, ggml_tensor* pos, co
   return ggml_reshape_2d(c, o, D * h.n_head, T);
 }
 
-// C: routed experts from `exps` (slots or staging) with remapped ids, shared expert, residual.
+// C: routed experts from `exps` (slots or staging) with remapped ids, shared expert, residual. `held` names the expert
+// at each position of `exps` (-1 for none), for the NVFP4 weight scales.
 static void build_C(G& g, int l, int T, ggml_tensor* const exps[3], const std::vector<int32_t>& slot_ids,
-                    const std::vector<float>* w_host = nullptr) {
+                    const std::vector<int>& held, const std::vector<float>* w_host = nullptr) {
   const Hparams& h = g_hp;
   // routes per token: every routed expert, or with host weights as many as given (0 when every route missed)
   const int nr = w_host ? (int)(w_host->size() / T) : h.n_expert_used;
@@ -1109,16 +1114,13 @@ static void build_C(G& g, int l, int T, ggml_tensor* const exps[3], const std::v
     std::vector<int32_t> part(slot_ids.begin() + (size_t)t0 * nr, slot_ids.begin() + (size_t)(t0 + tc) * nr);
     ggml_tensor* ids = g.in(GGML_TYPE_I32, {nr, tc}, part);
     ggml_tensor* cur3 = ggml_reshape_3d(c, cur, h.n_embd, 1, tc);
-    // Weight scales follow the index space of `exps`: device slots map through expert_of, staging is by expert.
     const ExpertLayer& X = g_ex[l];
     auto mm = [&](int p, ggml_tensor* x) {
       if (X.scale[p].empty()) return ggml_mul_mat_id(c, exps[p], x, ids);
-      const bool slots = exps[p] == X.slot[p];
-      std::vector<float> sc(exps[p]->ne[2]);
-      for (size_t i = 0; i < sc.size(); ++i) {
-        const int e = slots ? X.expert_of[i] : (int)i;
-        sc[i] = e >= 0 ? X.scale[p][e] : 0.0f;  // an empty slot is never routed with a nonzero weight
-      }
+      if (held.size() != (size_t)exps[p]->ne[2]) die("build_C: expert map size mismatch");
+      std::vector<float> sc(held.size());
+      for (size_t i = 0; i < sc.size(); ++i)
+        sc[i] = held[i] >= 0 ? X.scale[p][held[i]] : 0.0f;  // a position with no expert is never routed with a nonzero weight
       return ggml_mul_mat_id_ext(c, exps[p], x, ids, g.in(GGML_TYPE_F32, {(int64_t)sc.size()}, sc), nullptr);
     };
     ggml_tensor* up = mm(1, cur3);    // [3072, 4, tc]
@@ -1250,6 +1252,7 @@ static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std:
     double t1 = now_s();
     std::vector<int32_t> slot_ids;
     std::vector<StagedAdmit> staged_admits;
+    std::vector<int> held;  // the expert at each position of exps (build_C)
     ggml_tensor* exps[3];
     admit_wait(l);
     int distinct = 0;
@@ -1258,7 +1261,7 @@ static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std:
       for (int32_t e : ids_host) distinct += !seen[e]++;
     }
     if (sweep || distinct > g_slots - h.n_expert_used) {
-      staged_admits = fill_staging(l, ids_host, sweep ? host_area : -1, slot_ids);
+      staged_admits = fill_staging(l, ids_host, sweep ? host_area : -1, slot_ids, held);
       for (int p = 0; p < 3; ++p) exps[p] = g_ex[l].vex[p];
       if (sweep) {
         host_area ^= 1;
@@ -1328,9 +1331,9 @@ static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std:
             hit_slots.push_back(slot_ids[k]);
             hit_w.push_back(w_h[k]);
           }
-        build_C(gg, l, T, exps, hit_slots, &hit_w);
+        build_C(gg, l, T, exps, hit_slots, X.expert_of, &hit_w);
       } else
-      build_C(gg, l, T, exps, slot_ids, &w_gpu);
+      build_C(gg, l, T, exps, slot_ids, X.expert_of, &w_gpu);
       run_async(gg);
       if (!miss.empty()) {
         double tc0 = now_s();
@@ -1453,12 +1456,13 @@ static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std:
     } else {
       route_to_slots(l, ids_host, slot_ids);
       for (int p = 0; p < 3; ++p) exps[p] = g_ex[l].slot[p];
+      held = g_ex[l].expert_of;
     }
     g_t_experts += now_s() - t1;
     DBG("layer %d C\n", l);
     double t2 = now_s();
     G g;
-    build_C(g, l, T, exps, slot_ids);
+    build_C(g, l, T, exps, slot_ids, held);
     run(g);
     g_t_graph += now_s() - t2;
     g_tC += now_s() - t2;
@@ -1543,7 +1547,7 @@ static void reserve_compute() {
       const int rows = sweep ? h.n_expert : g_slots;
       for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t)(i % rows);
       G g;
-      build_C(g, l, T, exps, ids);
+      build_C(g, l, T, exps, ids, std::vector<int>(exps[0]->ne[2], -1));  // sizes only: the scale values do not matter
       reserve(g);
     }
   } catch (...) {
