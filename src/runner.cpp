@@ -3,6 +3,8 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -23,6 +25,8 @@
 #include <vector>
 
 #include "chat_template.hpp"
+#include "draft_policy.hpp"
+#include "dspark.hpp"
 #include "engine.hpp"
 #include "text_contract.hpp"
 #include "tokenizer.hpp"
@@ -142,6 +146,7 @@ public:
       throw std::logic_error("MiniMax slot is not ready for mutation");
     if (first < end)
       guard.BeforeOverwrite(kRowsId, first, end);
+    dspark::Invalidate(session, static_cast<int>(first));
   }
   void BeforeRelease() noexcept;
 
@@ -150,6 +155,9 @@ public:
   engine::Session* session;
   std::size_t position{0};
   std::vector<float> logits;
+  // DSpark decode: a token already emitted but not evaluated yet (DecodeStep).
+  std::optional<std::int32_t> spec_pending;
+  DraftBackoff backoff;
   bool restoring{false};
   std::atomic<bool> failed{false};
   std::atomic<std::size_t> pending{0};
@@ -214,13 +222,28 @@ public:
     const auto& state = As(slot);
     if (!state.IsValid() || first > end || end > context_)
       throw std::invalid_argument("invalid MiniMax prefill plan");
+    // Equal passes of at most one engine batch: every pass reads each uncached expert its rows route to, however
+    // few rows it has, so a short last pass costs nearly a whole one (209 rows after 16,384 took 2.5-2.9 s).
     const Rows batch = static_cast<Rows>(engine::GetInfo().ubatch);
     std::vector<Rows> result;
+    if (first == end) return result;
+    const Rows n = (end - first + batch - 1) / batch, width = (end - first + n - 1) / n;
     while (first < end) {
-      first += std::min(end - first, batch);
+      first += std::min(end - first, width);
       result.push_back(first);
     }
     return result;
+  }
+  Rows OptionalCaptureBoundary(const cache::Slot& slot, Rows position,
+                               Rows prompt) const override {
+    // A split pass repeats that read, so an optional checkpoint goes to the last planned pass end at or before it,
+    // or is dropped (0).
+    const auto& state = As(slot);
+    if (!state.IsValid() || state.position >= position) return 0;
+    Rows at = 0;
+    for (const Rows end : PlanPrefill(slot, state.position, prompt))
+      if (end <= position) at = end;
+    return at;
   }
   void BeginRestore(cache::Slot& slot,
                     std::span<const cache::ComponentPosition> positions) override {
@@ -250,6 +273,9 @@ public:
     state.expected = std::move(ordered);
     state.coverage.assign(descriptors_.size(), {});
     state.logits.assign(vocab_, 0.0f);
+    state.spec_pending.reset();
+    // restored rows carry no drafter context
+    dspark::Invalidate(state.session, 0);
     state.restoring = true;
   }
   cache::Completion CapturePrivate(const cache::Slot& slot, cache::ComponentId id,
@@ -400,6 +426,8 @@ public:
       state.BeforeRelease();
       state.position = 0;
       state.logits.clear();
+      state.spec_pending.reset();
+      dspark::Invalidate(state.session, 0);
       state.failed = false;
       state.restoring = false;
       state.expected.clear();
@@ -543,7 +571,7 @@ public:
     id << "tokenizer=minimax-m2-bpe-nfc-v1\n"
        << "chat_template=minimax-m31-v1\n"
        << "state_abi=" << kStateAbi << '\n'
-       << "payload_layout=minimax-m31-kv-f16-indexer-f32-v1\n"
+       << "payload_layout=minimax-m31-kv-f16-indexer-f16-v1\n"
        << "context_tokens=" << context_ << '\n'
        << "prefill_ubatch=" << engine::GetInfo().ubatch << '\n';
     const auto canonical = id.str();
@@ -586,6 +614,8 @@ public:
                 .incremental_prefill = true,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
+                // DSpark: DecodeStep emits up to a block plus one token per verification pass
+                .multi_token_decode = dspark::Loaded(),
                 .prefix_reuse = true,
             },
         .sampling_defaults = sampling_defaults_,
@@ -605,7 +635,8 @@ public:
         vision_ ? vision_->WeightBytes() + vision_->ComputeBytes() : 0;
     return {
         .resident_weights_bytes = info.resident_bytes + info.expert_cache_bytes +
-                                  info.staging_bytes + info.compute_bytes + vision_bytes,
+                                  info.staging_bytes + info.compute_bytes + vision_bytes +
+                                  (dspark::Loaded() ? dspark::DeviceBytes() : 0),
         .state_capacity_bytes = capacity,
         .per_request_state_bytes = info.session_bytes,
         // The engine allocates its compute buffer at its peak during load and every session shares it, so
@@ -745,6 +776,9 @@ public:
       throw std::logic_error("MiniMax prefill offset does not match its state");
     if (offset >= prompt.size())
       throw std::logic_error("MiniMax prefill has no remaining input");
+    // a token a decode step emitted but did not evaluate is part of this prompt
+    slot.spec_pending.reset();
+    slot.backoff = {};
     const std::size_t consumed = std::min<std::size_t>(
         {max_input_tokens, prompt.size() - offset,
          static_cast<std::size_t>(engine::GetInfo().ubatch)});
@@ -813,10 +847,147 @@ public:
     const std::int32_t t = Token(token);
     Evaluate(slot, {&t, 1});
   }
+  // DSpark decode: the drafter proposes a block after `pending` (emitted, not evaluated yet), one pass verifies
+  // [pending, drafts], and each draft that equals the sample from the logits before it is emitted; the first sample
+  // that differs (or the one after the last draft) is emitted too and becomes the next `pending`, as Gufo's DSpark
+  // runner leaves its bonus token. Sampling every row with the request's sampler keeps the output distribution.
+  ext::TextDecodeStep DecodeStep(ext::TextRunnerState& state, std::size_t max_tokens,
+                                 sampling::SamplerState& sampler) const override {
+    if (!dspark::Loaded())
+      return ext::TextModelRunner::DecodeStep(state, max_tokens, sampler);
+    ext::TextDecodeStep step;
+    if (max_tokens == 0)
+      return step;
+    auto& slot = RequireState(state).slot();
+    const std::size_t vocab = static_cast<std::size_t>(engine::GetInfo().vocab);
+    // The host accepts the emitted tokens into `sampler` after the step; later tokens of the same step are sampled
+    // from a copy that has accepted the earlier ones, and the copy's RNG state goes back to `sampler`.
+    sampling::SamplerState local = sampler;
+    struct RngBack {
+      sampling::SamplerState& to;
+      sampling::SamplerState& from;
+      ~RngBack() { to.SetRngState(from.rng_state()); }
+    } rng_back{sampler, local};
+    const auto emit = [&](std::int32_t token, const float* logits) {
+      auto lp = sampling::CollectLogprobs({logits, vocab}, static_cast<ext::TextRunnerToken>(token),
+                                          sampler.config().logprobs);
+      if (state.stop_at_eos() && token == tokenizer_->Eos()) {
+        step.stop = true;
+        step.terminal_logprobs = std::move(lp);
+        return true;
+      }
+      step.selections.push_back({.stop = false,
+                                 .token = static_cast<ext::TextRunnerToken>(token),
+                                 .piece = OutputPiece(token),
+                                 .logprobs = std::move(lp)});
+      local.Accept(static_cast<sampling::TokenId>(token));
+      return step.selections.size() >= max_tokens;
+    };
+    const auto sample = [&](const float* logits) {
+      return static_cast<std::int32_t>(local.Sample(std::span<const float>(logits, vocab)));
+    };
+    if (!slot.spec_pending) {
+      if (slot.position >= context_)
+        return {.stop = true};
+      if (slot.logits.empty())
+        throw std::logic_error("MiniMax selection without logits");
+      const std::int32_t t = sample(slot.logits.data());
+      const bool done = emit(t, slot.logits.data());
+      if (step.stop)
+        return step;
+      slot.spec_pending = t;
+      if (done)
+        return step;
+    }
+    const std::lock_guard lock(engine_mutex_);
+    const int P = static_cast<int>(slot.position);
+    if (P >= static_cast<int>(context_)) {  // the pending token is the context's last one
+      step.stop = true;
+      return step;
+    }
+    const std::int32_t q = *slot.spec_pending;
+    using clock = std::chrono::steady_clock;
+    const auto ms_since = [](clock::time_point t) {
+      return std::chrono::duration<double, std::milli>(clock::now() - t).count();
+    };
+    // the batch [pending, drafts] fills positions P..P+w, within the context and one engine pass
+    const int room = std::min({static_cast<int>(context_) - P - 1, engine::GetInfo().ubatch - 1, draft_max_});
+    const bool draft = room >= 1 && slot.backoff.Draft();
+    dspark::Proposal proposal;
+    double propose_ms = 0;
+    int w = 0;
+    if (draft) {
+      const auto t0 = clock::now();
+      proposal = dspark::Propose(slot.session, q, P, room);
+      propose_ms = ms_since(t0);
+      draft_costs_.ObservePropose(propose_ms);
+      w = ChooseDraftWidth(proposal.confidence.data(), room, draft_calibration_, draft_costs_);
+    }
+    std::vector<std::int32_t> batch{q};
+    batch.insert(batch.end(), proposal.tokens.begin(), proposal.tokens.begin() + w);
+    slot.BeforeWrite(slot.position, slot.position + batch.size());
+    slot.spec_pending.reset();
+    std::vector<float> v;
+    const auto t1 = clock::now();
+    try {
+      v = engine::Forward(slot.session, batch, P, {}, static_cast<int>(batch.size()));
+    } catch (...) {
+      slot.logits.clear();
+      throw;
+    }
+    const double verify_ms = ms_since(t1);
+    draft_costs_.ObserveVerify(w + 1, verify_ms);
+    if (w > 0) {
+      ++step.draft_rounds;
+      step.draft_tokens += static_cast<std::size_t>(w);
+    }
+    const std::size_t emitted_before = step.selections.size();
+    // rows [0, valid) hold the history; the logits of row `next` predict the token after them
+    int valid = 0, next = 0, reached = 0;  // reached: drafts compared with a sample
+    for (int i = 0;; ++i) {
+      const float* li = v.data() + static_cast<std::size_t>(i) * vocab;
+      const std::int32_t t = sample(li);
+      reached = std::min(i + 1, w);
+      if (i < w && t == proposal.tokens[static_cast<std::size_t>(i)]) {
+        ++step.draft_accepted_tokens;
+        const bool full = emit(t, li);
+        if (step.stop) {  // an accepted stop token is not emitted, so it is not part of the history either
+          valid = next = i + 1;
+          break;
+        }
+        if (full) {  // the accepted draft is evaluated: the next step samples from the row after it
+          valid = i + 2;
+          next = i + 1;
+          break;
+        }
+        continue;
+      }
+      emit(t, li);
+      valid = i + 1;
+      next = i;
+      if (!step.stop)
+        slot.spec_pending = t;
+      break;
+    }
+    slot.position = static_cast<std::size_t>(P + valid);
+    slot.logits.assign(v.data() + static_cast<std::size_t>(next) * vocab,
+                       v.data() + static_cast<std::size_t>(next + 1) * vocab);
+    dspark::Inject(slot.session, P, 0, valid);
+    const int accepted = static_cast<int>(step.draft_accepted_tokens);
+    for (int i = 0; i < reached; ++i)
+      draft_calibration_.Observe(proposal.confidence[static_cast<std::size_t>(i)], i < accepted);
+    const int emitted = static_cast<int>(step.selections.size() - emitted_before) + (step.stop ? 1 : 0);
+    if (draft)
+      slot.backoff.Observe(emitted, propose_ms + verify_ms, draft_costs_.Verify(1));
+    draft_stats_.Add(draft, w, accepted, reached, emitted, proposal.confidence, propose_ms, verify_ms);
+    return step;
+  }
   std::size_t CheckpointPosition(
       const ext::TextRunnerState& state) const override {
     return RequireState(state).slot().position;
   }
+  // Most drafts per verification pass (the provider's --speculative settings, at most the drafter's block).
+  void SetDraftTokens(int max_tokens) { draft_max_ = std::clamp(max_tokens, 1, dspark::BlockSize()); }
 
 private:
   static std::vector<ext::TextRunnerToken> Convert(
@@ -867,6 +1038,10 @@ private:
       throw;
     }
     slot.position = first + tokens.size();
+    if (dspark::Loaded()) {
+      const int captured = engine::CapturedRows();
+      dspark::Inject(slot.session, static_cast<int>(slot.position) - captured, 0, captured);
+    }
   }
 
   std::unique_ptr<Tokenizer> tokenizer_;
@@ -877,6 +1052,55 @@ private:
   std::shared_ptr<vision::Encoder> vision_;
   std::string vision_identity_;
   mutable std::mutex engine_mutex_;
+  int draft_max_{1};
+  mutable DraftCalibration draft_calibration_;
+  mutable DraftCosts draft_costs_;
+  // Every 100 decode steps, on the log: drafted steps, drafts verified and accepted, tokens per step, the acceptance
+  // of each reached draft by the confidence head's value (tenths), and the mean proposal and verification times by
+  // rows verified.
+  struct DraftStats {
+    long total{0}, steps{0}, drafted{0}, drafts{0}, accepted{0}, emitted{0}, bin_n[10]{}, bin_ok[10]{}, rows_n[9]{};
+    double propose_ms{0}, rows_ms[9]{}, emit_ms{0};
+    void Add(bool draft, int w, int acc, int reached, int out, const std::vector<float>& confidence,
+             double prop_ms, double verify_ms) {
+      ++steps;
+      drafted += draft;
+      drafts += w;
+      accepted += acc;
+      emitted += out;
+      propose_ms += prop_ms;
+      emit_ms += prop_ms + verify_ms;
+      for (int i = 0; i < reached; ++i) {
+        const int b = std::clamp(static_cast<int>(confidence[static_cast<std::size_t>(i)] * 10), 0, 9);
+        ++bin_n[b];
+        bin_ok[b] += i < acc;
+      }
+      rows_ms[w + 1] += verify_ms;
+      ++rows_n[w + 1];
+      if (steps < 100)
+        return;
+      total += steps;
+      std::ostringstream o;
+      o.setf(std::ios::fixed);
+      o.precision(2);
+      o << "dspark: " << total << " steps, the last " << steps << " (" << drafted << " drafted), " << drafts << " drafts verified, " << accepted
+        << " accepted, " << static_cast<double>(emitted) / steps << " tokens per step, "
+        << 1000.0 * emitted / emit_ms << " tok/s; propose ms " << (drafted ? propose_ms / drafted : 0.0)
+        << "; accepted by confidence:";
+      for (int b = 0; b < 10; ++b)
+        if (bin_n[b])
+          o << ' ' << b << '=' << bin_ok[b] << '/' << bin_n[b];
+      o << "; verify ms by rows:";
+      for (int r = 1; r < 9; ++r)
+        if (rows_n[r])
+          o << ' ' << r << '=' << rows_ms[r] / rows_n[r] << '/' << rows_n[r];
+      Log(o.str());
+      const long keep = total;
+      *this = {};
+      total = keep;
+    }
+  };
+  mutable DraftStats draft_stats_;
 };
 
 }  // namespace
@@ -890,8 +1114,11 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
     return nullptr;
   };
   try {
-    if (options.speculative.backend != ext::TextSpeculativeBackend::kDisabled)
-      return fail("MiniMax-M3.1 has no speculative decoding yet");
+    const bool dspark_on = options.speculative.backend == ext::TextSpeculativeBackend::kDSpark;
+    if (options.speculative.backend != ext::TextSpeculativeBackend::kDisabled && !dspark_on)
+      return fail("MiniMax-M3.1 drafts only with DSpark (--dspark-model)");
+    if (dspark_on && options.speculative.draft_model_path.empty())
+      return fail("--speculative dspark needs the drafter: --dspark-model dspark-MiniMax-M3.1-Flash-Q8_0.gguf");
     if (options.session_count == 0)
       return fail("HTTP session count must be at least one");
     std::shared_ptr<const core::GgufReader> reader = options.reader;
@@ -914,6 +1141,13 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
                                  : kDefaultContext;
     ApplyProviderOptions(options.provider_options, engine_options);
     engine::Load(engine_options);
+    if (dspark_on) {
+      try {
+        dspark::Load(options.speculative.draft_model_path);
+      } catch (const std::exception& e) {
+        return fail(std::string("Invalid MiniMax-M3.1 --dspark-model: ") + e.what());
+      }
+    }
     // Vision is opt-in: only an explicit --mmproj loads it (1.62 GiB of BF16
     // weights on the GPU, plus its compute buffer, allocated here).
     std::shared_ptr<vision::Encoder> vision;
@@ -936,10 +1170,13 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
     std::string fingerprint = options.disk_cache.model_artifact_fingerprint;
     if (!options.disk_cache.directory.empty() && fingerprint.empty())
       fingerprint = core::GgufIdentityHex(*reader);
-    return std::make_shared<Runner>(
+    auto runner = std::make_shared<Runner>(
         std::move(tokenizer), static_cast<std::uint32_t>(engine_options.context),
         options.session_count, std::move(fingerprint),
         ProbeSamplingDefaults(*reader), std::move(vision), std::move(vision_identity));
+    if (dspark_on)
+      runner->SetDraftTokens(static_cast<int>(options.speculative.max_draft_tokens));
+    return runner;
   } catch (const std::exception& e) {
     return fail(std::string("MiniMax-M3.1 load failed: ") + e.what());
   }

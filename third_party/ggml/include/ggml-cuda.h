@@ -26,6 +26,8 @@ GGML_BACKEND_API bool ggml_backend_is_cuda(ggml_backend_t backend);
 
 // device buffer
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device);
+// mm31: wraps device-accessible memory the caller owns as a weights buffer; see ggml-cuda.cu
+GGML_BACKEND_API ggml_backend_buffer_t ggml_backend_cuda_buffer_from_device_ptr(int device, void * ptr, size_t size);
 
 // conduct allreduce operation between devices
 GGML_BACKEND_API bool ggml_backend_cuda_allreduce_tensor(ggml_backend_t * backends, struct ggml_tensor ** tensors, size_t n_backends);

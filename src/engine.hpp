@@ -7,6 +7,7 @@
 #include <vector>
 
 struct ggml_backend;
+struct ggml_tensor;
 
 // The MiniMax-M3.1 engine: ggml (HIP) graphs, an own expert cache (device
 // slots for decode, a prefetched staging area for prefill, hybrid CPU experts
@@ -65,9 +66,28 @@ struct InputRows {
 };
 
 // Evaluates `tokens` at positions p0.. in `session` and returns the logits of
-// the last token. Positions before p0 must hold earlier rows.
+// its last `n_logits` tokens, one vocabulary row after another. Positions
+// before p0 must hold earlier rows. `n_logits` above 1 marks a speculative
+// verify batch: its missed experts run on the CPU, as a decode step's do.
 std::vector<float> Forward(Session* session, std::span<const std::int32_t> tokens,
-                           int p0, std::span<const InputRows> rows = {});
+                           int p0, std::span<const InputRows> rows = {}, int n_logits = 1);
+
+// Hidden states for a DSpark drafter. While `feat` is set, each Forward copies
+// its last min(tokens, max_rows) rows: block j of a row (n_embd values) is the
+// residual stream entering layer layers[j], or the last layer's output before
+// the final norm when layers[j] is the layer count. `feat` is F32
+// [layers.size() * n_embd, max_rows] on Backend(); row r of a call is column r.
+struct FeatureCapture {
+  ::ggml_tensor* feat{nullptr};
+  std::vector<int> layers;
+  int max_rows{0};
+};
+void SetFeatureCapture(const FeatureCapture& capture);
+// The rows the last Forward copied: the last CapturedRows() tokens of its batch.
+[[nodiscard]] int CapturedRows();
+// The target's token embeddings and output projection, which the drafter shares.
+[[nodiscard]] ::ggml_tensor* TokenEmbeddings();
+[[nodiscard]] ::ggml_tensor* OutputWeights();
 
 // The engine's GPU backend (a ggml_backend_t), for the vision encoder; callers
 // serialize its use with Forward.

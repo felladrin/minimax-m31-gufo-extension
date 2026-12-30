@@ -20,6 +20,7 @@
 #include "cases.hpp"
 #include "chat_template.hpp"
 #include "config.hpp"
+#include "draft_policy.hpp"
 #include "engine.hpp"
 #include "ggml.h"
 #include "gguf.h"
@@ -932,6 +933,76 @@ static void CheckOptions() {
     CHECK(!apply(o, "--prefill-ubatch", u), "--prefill-ubatch %lld accepted", (long long)u);
 }
 
+// The DSpark width policy (draft_policy.hpp) on its starting tables: confident drafts are all verified, unconfident
+// ones are not, a weak draft ends the block, and the calibration, the costs and the back-off follow what they observe.
+static void CheckDraftPolicy() {
+  namespace m = gufo::models::minimax_m31;
+  const m::DraftCalibration cal;
+  const m::DraftCosts cost;
+  const float sure[7] = {0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f};
+  const float weak[7] = {0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f};
+  const float mixed[7] = {0.99f, 0.99f, 0.2f, 0.99f, 0.99f, 0.99f, 0.99f};
+  CHECK(m::ChooseDraftWidth(sure, 7, cal, cost) == 7, "confident drafts: width %d, not 7",
+        m::ChooseDraftWidth(sure, 7, cal, cost));
+  CHECK(m::ChooseDraftWidth(sure, 3, cal, cost) == 3, "a block of 3 drafts: width %d, not 3",
+        m::ChooseDraftWidth(sure, 3, cal, cost));
+  CHECK(m::ChooseDraftWidth(weak, 7, cal, cost) == 0, "unconfident drafts: width %d, not 0",
+        m::ChooseDraftWidth(weak, 7, cal, cost));
+  // (1 + 0.99 + 0.99^2) / (16.3 + 180) beats every longer width once the third draft survives 0.24 of the time
+  CHECK(m::ChooseDraftWidth(mixed, 7, cal, cost) == 2, "a weak third draft: width %d, not 2",
+        m::ChooseDraftWidth(mixed, 7, cal, cost));
+  m::DraftCalibration learnt;
+  for (int i = 0; i < 200; ++i)
+    learnt.Observe(0.95f, false);
+  CHECK(learnt.Estimate(0.95f) < 0.1 && learnt.Estimate(0.5f) == cal.Estimate(0.5f),
+        "calibration after 200 rejections at 0.95: %g there, %g at 0.5", learnt.Estimate(0.95f), learnt.Estimate(0.5f));
+  CHECK(m::ChooseDraftWidth(sure, 7, learnt, cost) == 0, "drafts that are always rejected still verified");
+  CHECK(std::fabs(cost.Verify(1) - 98) < 1e-9 && std::fabs(cost.Verify(2) - 158) < 1e-6 &&
+            std::fabs(cost.Verify(8) - (158 + 6 * 18.4)) < 1e-6,
+        "starting costs: %g, %g, %g", cost.Verify(1), cost.Verify(2), cost.Verify(8));
+  // deep in a context with the GGUF out of the page cache (measured: 4 rows 688 ms, 8 rows 1,650 ms)
+  m::DraftCosts deep;
+  for (int i = 0; i < 40; ++i) {
+    deep.ObserveVerify(4, 688);
+    deep.ObserveVerify(8, 1650);
+  }
+  CHECK(std::fabs(deep.Verify(6) - 1169) < 0.05 * 1169, "Verify(6) %g, not near the line through 4 and 8 rows (1169)",
+        deep.Verify(6));
+  CHECK(m::ChooseDraftWidth(sure, 7, cal, deep) <= 1, "deep: width %d for steps whose cost grows 240 ms a row",
+        m::ChooseDraftWidth(sure, 7, cal, deep));
+  m::DraftCosts stalled;
+  stalled.ObserveVerify(4, 1e6);
+  CHECK(stalled.Verify(4) < 3 * cost.Verify(4), "a stalled step counted for more than 3 times the estimate: %g",
+        stalled.Verify(4));
+  for (int i = 0; i < 2000; ++i)
+    deep.ObserveVerify(1, 98);
+  CHECK(std::fabs(deep.Verify(8) - cost.Verify(8)) < 0.05 * cost.Verify(8),
+        "plain steps did not bring the line back: Verify(8) %g, starting %g", deep.Verify(8), cost.Verify(8));
+  m::DraftCosts fast;
+  for (int i = 0; i < 400; ++i)
+    fast.ObserveVerify(1, 50);
+  CHECK(std::fabs(fast.Verify(1) - 50) < 1 && fast.Verify(8) < cost.Verify(8),
+        "after 400 plain steps of 50 ms: Verify(1) %g, Verify(8) %g", fast.Verify(1), fast.Verify(8));
+  m::DraftBackoff backoff;
+  for (int i = 0; i < 8; ++i) {
+    CHECK(backoff.Draft(), "drafting skipped before the first eight steps");
+    backoff.Observe(1, 200, 100);
+  }
+  int skipped = 0;
+  while (!backoff.Draft())
+    ++skipped;
+  CHECK(skipped == 8, "a losing request skipped %d steps, not 8", skipped);
+  for (int i = 0; i < 8; ++i)
+    backoff.Observe(1, 200, 100);
+  skipped = 0;
+  while (!backoff.Draft())
+    ++skipped;
+  CHECK(skipped == 16, "a second losing round skipped %d steps, not 16", skipped);
+  for (int i = 0; i < 8; ++i)
+    backoff.Observe(3, 200, 100);
+  CHECK(backoff.Draft() && backoff.penalty == 0, "a winning round left a back-off");
+}
+
 int main(int argc, char** argv) {
   // `--dialect`: only the checks that need no weights (options and the tool
   // dialect), which CI runs.
@@ -943,6 +1014,7 @@ int main(int argc, char** argv) {
   try {
     CheckOptions();
     CheckToolDialect();
+    CheckDraftPolicy();
     if (dialect_only) {
       std::printf("%s: %d checks, %d failed\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
       return g_failures ? 1 : 0;
