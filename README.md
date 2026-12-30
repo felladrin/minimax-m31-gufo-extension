@@ -23,7 +23,7 @@ The conversation starts with a 6,987-token prompt. Each turn adds 3,438 to 5,331
 
 Output stays close to 1.0.0. On three code prompts (20,000, 50,000 and 78,000 characters), the first-token KL divergence was at most 1.14e-04, and the 48 greedy tokens matched for the first 36, 19 and 28. It isn't bit-identical: the new prefill passes and kernels add in a different order.
 
-[`docs/benchmarks.json`](docs/benchmarks.json) has the numbers of Gufo's `model-bench` for 2.0.0 (thinking off, greedy decoding, a 36,864-token context and the default 40 GiB expert cache), one run per depth. A 2,048-token prompt with 128 tokens out ran at 408.31 tok/s prefill and 11.2 tok/s decode with nothing cached, and at 373.04 and 11.3 tok/s behind 32,768 cached tokens. Loading time, memory and several users aren't in it: a cold load needs root, `model-bench` reads memory through a Gufo binary on the host, and the extension has only been tested with one session.
+[`docs/benchmarks.json`](docs/benchmarks.json) has the numbers of Gufo's `model-bench` for 2.0.0 (thinking off, greedy decoding, a 36,864-token context and the default 40 GiB expert cache), one run per depth. A 2,048-token prompt with 128 tokens out ran at 395.14 tok/s prefill and 11.42 tok/s decode with nothing cached, and at 358.37 and 11.39 tok/s behind 32,768 cached tokens. With the DSpark drafter, decode was 1.08x to 1.31x faster (12.48 to 14.95 tok/s). The gain changes from run to run: an earlier run of the same code got 1.00x to 1.19x, because the width policy decides from the drafter's confidence and the costs it measures. Loading time, memory and several users aren't in it: a cold load needs root, `model-bench` reads memory through a Gufo binary on the host, and the extension has only been tested with one session.
 
 ## Install
 
@@ -31,6 +31,8 @@ Output stays close to 1.0.0. On three code prompts (20,000, 50,000 and 78,000 ch
 gufo extension install /path/to/minimax-m31-gufo-extension --yes
 gufo serve llm --model /path/to/MiniMax-M3.1-Flash-UD-IQ2_XXS-P84-00001-of-00004.gguf --mmproj /path/to/mmproj-BF16.gguf -c 131072 --expert-cache-gib 49 -j 1
 ```
+
+Gufo can also download the files: `gufo model install minimax-m31-pruned-285b-iq2xxs` gets the weights and the projector (93.6 GB), and `gufo serve llm --model minimax-m31-pruned-285b-iq2xxs` loads both.
 
 The build vendors ggml and compiles for several minutes (`CMAKE_BUILD_PARALLEL_LEVEL` limits the build jobs). It builds the CPU kernels for the CPU of the machine that runs the install, so install it on the machine that will serve it.
 
@@ -87,9 +89,9 @@ Gufo's default disk cache budget (`--cache-disk-bytes`, 8 GiB) holds a session o
 
 ### DSpark drafter
 
-MiniMax ships a DSpark drafter with the model (unsloth's [`dspark-MiniMax-M3.1-Flash-Q8_0.gguf`](https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF/blob/main/dspark-MiniMax-M3.1-Flash-Q8_0.gguf), 2.09 GB). Pass it with `--dspark-model` to draft up to 7 tokens per step. The extension verifies only the drafts it expects to keep: it ports the width policy of Gufo's Inkling engine, from the drafter's confidence and the measured cost of each verify width.
+MiniMax ships a DSpark drafter with the model (unsloth's [`dspark-MiniMax-M3.1-Flash-Q8_0.gguf`](https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF/blob/main/dspark-MiniMax-M3.1-Flash-Q8_0.gguf), 2.09 GB). Pass it with `--dspark-model` to draft up to 7 tokens per step. The manifest lists it as an optional part of the model: `gufo model install minimax-m31-pruned-285b-iq2xxs --component mmproj --component dspark` downloads it with the projector (`--component` replaces the default list), and serving the model by id then turns it on (`--speculative off` leaves it out). The extension verifies only the drafts it expects to keep: it ports the width policy of Gufo's Inkling engine, from the drafter's confidence and the measured cost of each verify width.
 
-It's off by default, and I don't serve it yet. In one run of the 9-turn conversation, decode went from 10.81-11.00 to 11.84 tok/s (2.65 to 2.85 tokens per step), prefill didn't change, GTT peaked 2,952 MiB higher, and each turn read 17.0 GB from the NVMe instead of 10.0-11.8. Every extra token in a verify step routes to its own experts, and the ones the cache misses are read from the NVMe, so drafting gains less on this machine than on a model that fits in GPU memory.
+I don't serve it yet. In one run of the 9-turn conversation, decode went from 10.81-11.00 to 11.84 tok/s (2.65 to 2.85 tokens per step), prefill didn't change, GTT peaked 2,952 MiB higher, and each turn read 17.0 GB from the NVMe instead of 10.0-11.8. Every extra token in a verify step routes to its own experts, and the ones the cache misses are read from the NVMe, so drafting gains less on this machine than on a model that fits in GPU memory.
 
 ## Diagnostics
 
@@ -138,6 +140,8 @@ What it checks:
 
 `tests/run_session_fit_check.sh` needs the GPU (run it in the container with the GPU devices, nothing else loaded, under a memory guard): one session must load with its compute buffer allocated at load, and Gufo must refuse 1,000 sessions at load.
 
+`tests/run_prefill_check.sh` needs the GPU too, and a GGUF with NVFP4 experts (unsloth's `UD-IQ3_S`): a 683-token prompt in one prefill pass must give the same first-token distribution as the same prompt fed one token at a time (`--prefill-ubatch 1`), within a KL of 0.004. With the code merged in [#8](https://github.com/felladrin/minimax-m31-gufo-extension/pull/8), a pass gave each staged NVFP4 expert the weight scale of another expert, and the check failed with 0.0170. With the fix, it passes with 0.00058. On the pruned GGUF, which has no scales, it gives 0.0036 (the two paths add in a different order), so the check is meant for NVFP4 files.
+
 `proto/` has the standalone prototype of the engine (`mm31.cpp`, from before it became a Gufo extension) and the scripts I used to compare it with llama.cpp (`ref.py`, `compare.py`). You don't need it to run the extension. To build it, pass `-DLLAMA_CPP_DIR=/path/to/llama.cpp` (it builds that checkout's ggml).
 
 ## What could still make it faster
@@ -153,7 +157,7 @@ Leads I haven't followed yet, with what I know about each:
 
 ## Releases
 
-- 2.0.0 (2026-12-29): prefill 2.3x to 2.6x and decode about 1.7x faster than 1.0.0 on the same file (see Numbers). The manifest lists only the pruned GGUF, [Felladrin/gguf-MiniMax-M3.1-Flash-pruned-285B](https://huggingface.co/Felladrin/gguf-MiniMax-M3.1-Flash-pruned-285B), and requires Gufo 0.45.0. New: an optional DSpark drafter (`--dspark-model`). The indexer keys are stored in F16 now, so prompt caches of 1.0.0 aren't reused.
+- 2.0.0 (2026-12-29): prefill 2.3x to 2.6x and decode about 1.7x faster than 1.0.0 on the same file (see Numbers). The manifest lists only the pruned GGUF, [Felladrin/gguf-MiniMax-M3.1-Flash-pruned-285B](https://huggingface.co/Felladrin/gguf-MiniMax-M3.1-Flash-pruned-285B), and requires Gufo 0.45.0. New: an optional DSpark drafter (`--component dspark` at install, or `--dspark-model`), and `gufo model install minimax-m31-pruned-285b-iq2xxs` works (Gufo 0.45.0 refused the model of 1.0.0, which named no entry among its shards). The indexer keys are stored in F16 now, so prompt caches of 1.0.0 aren't reused.
 - 1.0.0 (2026-12-28): the code of 0.2.1. The manifest bounds the extension API below 0.3.139 (Gufo 0.45.0 is 0.3.138), so a later Gufo needs a new release, and `docs/benchmarks.json` had `model-bench`'s numbers on Gufo 0.45.0 (depth 0 only).
 - 0.2.1 (2026-12-18): tool calls work on Gufo 0.43.0. Several calls in one block come back as separate calls (they came back as one); the grammar lets the model write a second call (it had to close the block); a streamed call no longer leaks the closer into its arguments or ends with an unsafe-stream error; a reply cut by the token limit during a second call keeps the first one, as it was streamed; and a string argument that starts with a bracket or a brace but isn't JSON (an INI file) no longer makes Gufo drop the call. The manifest asks for extension API 0.3.111 (Gufo 0.43.0): the code needs only 0.3.97, but 0.43.0 is the Gufo I tested it on, and no release has the APIs in between. Needs Gufo 0.43.0 or later.
 - 0.2.0 (2026-12-15): MiniMax's own tool-call syntax, registered as a Gufo tool dialect; needs a Gufo built from main after gufo-org/gufo#2016 (extension API 0.3.97).
