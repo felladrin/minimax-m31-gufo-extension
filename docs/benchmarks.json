@@ -1,17 +1,17 @@
 {
   "schema": "gufo-benchmarks/2",
   "model": {
-    "id": "minimax-m3.1-flash",
-    "name": "MiniMax-M3.1-Flash UD-IQ2_XXS",
+    "id": "minimax-m3.1-flash-pruned-285b",
+    "name": "MiniMax-M3.1-Flash pruned 285B UD-IQ2_XXS",
     "category": "llm",
-    "summary": "MiniMax-M3.1-Flash (427B MoE, 4 of 128 experts active per layer, MiniMax Sparse Attention), served by the minimax_m31 extension from the unsloth UD-IQ2_XXS GGUF, with the routed experts streamed from the file into a 40 GiB GPU expert cache (the default). Measured with thinking off and greedy decoding, at depth 0 (see the single-ar suite).",
+    "summary": "MiniMax-M3.1-Flash with 84 of the 128 routed experts per layer (primitive-ai's pruned build, 4 active per layer, MiniMax Sparse Attention), served by the minimax_m31 extension from unsloth's UD-IQ2_XXS GGUF cut to those experts, with the routed experts streamed from the file into a 40 GiB GPU expert cache (the default). Measured with thinking off and greedy decoding.",
     "variants": {
       "default": {
         "label": "UD-IQ2_XXS"
       }
     },
     "max_context": 1048576,
-    "format": "unsloth UD-IQ2_XXS GGUF"
+    "format": "unsloth UD-IQ2_XXS GGUF cut to 84 routed experts per layer (Felladrin/gguf-MiniMax-M3.1-Flash-pruned-285B)"
   },
   "hosts": {
     "41cf9f11bbcad851e6c718dcdf59731b9258663698d455488ec2e74bf0c43f3c": {
@@ -46,23 +46,23 @@
     }
   },
   "runs": {
-    "gufo-2026-12-29-3b440f24-single-ar": {
+    "gufo-2026-12-30-1738cc78-single-ar": {
       "engine": "gufo",
-      "version": "3b440f2445c2901626220821dc0f0ebb7b6a52c1",
+      "version": "1738cc78d719f122eea941963bf711d19098e246",
       "dirty": false,
       "build": "nix-release",
-      "date": "2026-12-29",
+      "date": "2026-12-30",
       "host": "41cf9f11bbcad851e6c718dcdf59731b9258663698d455488ec2e74bf0c43f3c",
       "command": [
         "gufo-045-mm.sh",
         "serve",
         "--port",
-        "55085",
+        "60117",
         "--sessions",
         "1",
         "llm",
         "--model",
-        "MiniMax-M3.1-Flash-UD-IQ2_XXS-00001-of-00004.gguf",
+        "MiniMax-M3.1-Flash-UD-IQ2_XXS-P84-00001-of-00004.gguf",
         "--context",
         "36864",
         "--served-model-name",
@@ -74,17 +74,13 @@
       ],
       "extension": {
         "name": "minimax_m31",
-        "version": "1.0.0",
-        "revision": "d01f4d30ff919c683e65633643ad502a76886904"
+        "version": "2.0.0",
+        "revision": "853150d71a77e46e852e502a49eb11aaa5376dda"
       },
       "notes": [
         "pp2048/tg128; depth is a cached conversation prefix of synthetic text, one text cut at every depth (8-token reply); measured turn task is recorded per row; tolerance max(32, 0.500%) on cache_n and prompt_n; actual counts per sample in rows",
-        "synthetic text: 1.127 tokens/word, template overhead 192 tokens",
-        "warm-up: 1 discarded request(s) of the timed shape at each depth before its 1 timed repetition(s)",
-        "not measured, d4096: depth 4096: cached prefix outside tolerance after 4 attempts",
-        "not measured, d8192: depth 8192: cached prefix outside tolerance after 4 attempts",
-        "not measured, d16384: depth 16384: cached prefix outside tolerance after 4 attempts",
-        "not measured, d32768: depth 32768: cached prefix outside tolerance after 4 attempts"
+        "synthetic text: 1.128 tokens/word, template overhead 192 tokens",
+        "warm-up: 1 discarded request(s) of the timed shape at each depth before its 1 timed repetition(s)"
       ]
     }
   },
@@ -113,15 +109,15 @@
             "depth": 0
           },
           "status": "measured",
-          "run": "gufo-2026-12-29-3b440f24-single-ar",
+          "run": "gufo-2026-12-30-1738cc78-single-ar",
           "metrics": {
             "prefill_tok_s": {
-              "value": 160.76,
+              "value": 408.31,
               "sd": null,
               "n": 1
             },
             "decode_tok_s": {
-              "value": 6.77,
+              "value": 11.2,
               "sd": null,
               "n": 1
             }
@@ -132,31 +128,82 @@
           "params": {
             "depth": 4096
           },
-          "status": "todo"
+          "status": "measured",
+          "run": "gufo-2026-12-30-1738cc78-single-ar",
+          "metrics": {
+            "prefill_tok_s": {
+              "value": 394.87,
+              "sd": null,
+              "n": 1
+            },
+            "decode_tok_s": {
+              "value": 11.34,
+              "sd": null,
+              "n": 1
+            }
+          }
         },
         {
           "engine": "gufo",
           "params": {
             "depth": 8192
           },
-          "status": "todo"
+          "status": "measured",
+          "run": "gufo-2026-12-30-1738cc78-single-ar",
+          "metrics": {
+            "prefill_tok_s": {
+              "value": 382.3,
+              "sd": null,
+              "n": 1
+            },
+            "decode_tok_s": {
+              "value": 11.17,
+              "sd": null,
+              "n": 1
+            }
+          }
         },
         {
           "engine": "gufo",
           "params": {
             "depth": 16384
           },
-          "status": "todo"
+          "status": "measured",
+          "run": "gufo-2026-12-30-1738cc78-single-ar",
+          "metrics": {
+            "prefill_tok_s": {
+              "value": 378.14,
+              "sd": null,
+              "n": 1
+            },
+            "decode_tok_s": {
+              "value": 11.48,
+              "sd": null,
+              "n": 1
+            }
+          }
         },
         {
           "engine": "gufo",
           "params": {
             "depth": 32768
           },
-          "status": "todo"
+          "status": "measured",
+          "run": "gufo-2026-12-30-1738cc78-single-ar",
+          "metrics": {
+            "prefill_tok_s": {
+              "value": 373.04,
+              "sd": null,
+              "n": 1
+            },
+            "decode_tok_s": {
+              "value": 11.3,
+              "sd": null,
+              "n": 1
+            }
+          }
         }
-      ],
-      "description": "Measured at depth 0 only. At deeper depths model-bench takes the template's whole overhead (192 tokens: the system and developer turns MiniMax's template writes into every prompt) off the measured turn, though those turns are already in the cached prefix, so the turn came out at about 1,860 tokens, outside its 32-token tolerance, in all 4 attempts at each depth."
+      ]
     },
     {
       "id": "loading",
