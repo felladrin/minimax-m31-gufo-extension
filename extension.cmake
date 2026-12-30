@@ -93,6 +93,7 @@ endif()
 gufo_extension_target(
   NAME gufo_minimax_m31_text
   SOURCES
+    src/dspark.cpp
     src/engine.cpp
     src/provider.cpp
     src/runner.cpp

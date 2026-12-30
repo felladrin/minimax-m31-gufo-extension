@@ -1,47 +1,35 @@
 # minimax-m31-gufo-extension
 
-A [Gufo](https://gufo.blog) extension that serves [MiniMax-M3.1-Flash](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash) (427B MoE, 4 of 128 experts active per layer, MiniMax Sparse Attention) on a single AMD Strix Halo with 128 GB of unified memory.
+A [Gufo](https://gufo.blog) extension that serves [MiniMax-M3.1-Flash](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash) (a MoE with 4 routed experts active per layer and MiniMax Sparse Attention) on a single AMD Strix Halo with 128 GB of unified memory.
 
-It reads the [unsloth/MiniMax-M3.1-Flash-GGUF](https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF) `UD-IQ2_XXS` files (125.7 GiB) and streams the routed experts from the NVMe through a cache in GPU memory.
+It reads [Felladrin/gguf-MiniMax-M3.1-Flash-pruned-285B](https://huggingface.co/Felladrin/gguf-MiniMax-M3.1-Flash-pruned-285B) (85.57 GiB): unsloth's `UD-IQ2_XXS` with each MoE layer cut to the 84 routed experts (of 128) that [primitive-ai/MiniMax-M3.1-Flash-pruned-285B-NVFP4](https://huggingface.co/primitive-ai/MiniMax-M3.1-Flash-pruned-285B-NVFP4) keeps. The kept tensors are copied byte for byte, so nothing was quantized again. The extension streams the routed experts from the NVMe through a cache in GPU memory.
 
-Files with NVFP4 experts load too (`UD-IQ3_S` has them in three layers, each with a per-expert `.scale` tensor), but all the numbers below are from `UD-IQ2_XXS`.
+Status: 2.0.0. Text, images and tool calls. Maintainer: [@felladrin](https://github.com/felladrin).
 
-Status: 1.0.0. Text, images and tool calls. Maintainer: [@felladrin](https://github.com/felladrin).
+Requires Gufo 0.45.0 (extension API 0.3.138). A later Gufo needs a new release. Supported: Linux on Strix Halo (gfx1151).
 
-Requires Gufo 0.43.0, 0.44.0 or 0.45.0 (extension API 0.3.111 to 0.3.138). A later Gufo needs a new release. From Gufo 0.44.0, tool arguments come back with the types in the tool's schema.
-
-Supported: Linux on Strix Halo (gfx1151). Every number below was measured on Gufo 0.41.0 (extension API 0.3.76); the native tool dialect (since 0.2.0) uses the keyed tag closers of gufo-org/gufo#2016, so 0.41.0 and 0.42.0 (API 0.3.92) don't build it. 0.2.0 needed a Gufo built from main after that PR; 0.2.1 requires Gufo 0.43.0 (extension API 0.3.111), the first release with it. On 0.42.0 prefill was 2.5 % slower than on 0.41.0 in the same session. (Decode speed varies too much between runs of this model to compare the two.)
-
-The code of 0.2.1, which 1.0.0 keeps, also runs unchanged on Gufo 0.44.0 and 0.45.0 (rebuilt from the same source). On 0.44.0 it passed the CPU checks (252), the dialect checks (89) and 14 of 14 tool-call checks (2026-12-20). There, the 25,773-token prompt below ran at 159.09 tok/s prefill and 3.60 tok/s decode (mean of two fresh loads). That's inside the spread of 0.43.0's runs. On 0.45.0 (2026-12-25), over 12 runs, prefill was 5.1 % slower than on 0.44.0 and decode 0.1 % slower. Output, tools and images passed. But on a single version, prefill moved between 129 and 184 tok/s and decode between 2.5 and 4.0, so that difference isn't settled. I serve it on 0.44.0.
+Up to 1.0.0, the extension listed unsloth's full `UD-IQ2_XXS` (125.7 GiB). 2.0.0 lists only the pruned file, and every number below comes from it. On 9 test prompts (greedy, thinking off), the pruned file matched the full model on English facts, code, logic and a tool call. In Portuguese and Chinese it did worse: it mixed English words into the answers, repeated characters in Chinese and got a date wrong.
 
 ## Numbers
 
-Same machine (Strix Halo, gfx1151, 128 GB), same GGUF, a 25,773-token prompt and 200 generated tokens:
+Gufo 0.45.0 on the same machine, the pruned GGUF, `-c 131072 --expert-cache-gib 49 --mmproj`, greedy decoding:
 
-| Engine | Prefill (tok/s) | Decode (tok/s) |
+| Workload | 1.0.0 prefill / decode (tok/s) | 2.0.0 prefill / decode (tok/s) |
 | --- | --- | --- |
-| Gufo 0.41.0 + this extension, first request | 175.02 | 5.13 |
-| Gufo 0.41.0 + this extension, second request (expert cache warm) | 177.03 | 6.06 |
-| llama.cpp HIP, `-cmoe -np 1 --moe-cache-mib 32000` | 120.64 | 4.29 |
-| llama.cpp Vulkan b13146, `-ncmoe 40 -np 1` | 56.23 | 4.88 |
+| A 9-turn conversation (mean of the 8 turns after the first) | 160.7 / 6.43 | 364.7-424.5 / 10.81-11.00 |
+| One 105,657-token prompt, 200 tokens out | 115.76 / 5.90 | 394.82 / 8.15 |
 
-Peak GPU memory (GTT) during the Gufo run was 63,725 MiB.
+The conversation starts with a 6,987-token prompt. Each turn adds 3,438 to 5,331 tokens, up to 39,567, and generates 109 to 255. The 2.0.0 ranges come from 4 runs (two builds of the same code); 1.0.0 ran once, and the long prompt ran once on each. Per turn, 2.0.0 also read less from the NVMe: 10.0 to 11.8 GB, against 33.25 GB.
 
-[`docs/benchmarks.json`](docs/benchmarks.json) has the numbers of Gufo's `model-bench` for 1.0.0 on Gufo 0.45.0 (thinking off, greedy decoding, a 36,864-token context and the default 40 GiB expert cache): a 2,048-token prompt and 128 generated tokens ran at 160.76 tok/s prefill and 6.77 tok/s decode, in one run.
+Output stays close to 1.0.0. On three code prompts (20,000, 50,000 and 78,000 characters), the first-token KL divergence was at most 1.14e-04, and the 48 greedy tokens matched for the first 36, 19 and 28. It isn't bit-identical: the new prefill passes and kernels add in a different order.
 
-It has no deeper depths: there, `model-bench` cut each new turn by the template's 192 tokens of system and developer turns, which were already in the cached prefix, so every turn missed its tolerance. Loading time, memory and several users aren't in it either (a cold load needs root, `model-bench` reads memory through a Gufo binary on the host, and the extension has only been tested with one session).
-
-Short prompts are slow, though: a prompt of a few hundred tokens already routes to most experts of every layer, and the ones that aren't in the GPU cache are read from the GGUF. So, prompts of 228 to 384 tokens took about 12 s each (24 s for the first prompt after loading).
-
-Output agrees with llama.cpp (`-np 1`, real sparse attention) through Gufo's HTTP API: on a 4,860-token prompt, all 16 greedy tokens match, with a max top-5 log-probability difference of 0.0205. On the 25,773-token prompt, the first 5 tokens match, then both engines hit a near-tie (two tokens 0.04 apart in log-probability) and pick different ones.
-
-With images (one image and "Describe this image in one sentence."), 3 of 4 test images give the same 16 greedy tokens as llama.cpp with `--mmproj` (max log-probability difference 0.142). The 4th one matches until a near-tie at the 4th token (" flat" or " vector", 0.06 apart in Gufo). Every description was correct (a tabby cat, tomatoes on a wooden table, a desert landscape with red mesas, a red circle and a blue rectangle on a gradient), and each request took 15 to 33 s.
+[`docs/benchmarks.json`](docs/benchmarks.json) has the numbers of Gufo's `model-bench` for 2.0.0 (thinking off, greedy decoding, a 36,864-token context and the default 40 GiB expert cache), one run per depth. A 2,048-token prompt with 128 tokens out ran at 408.31 tok/s prefill and 11.2 tok/s decode with nothing cached, and at 373.04 and 11.3 tok/s behind 32,768 cached tokens. Loading time, memory and several users aren't in it: a cold load needs root, `model-bench` reads memory through a Gufo binary on the host, and the extension has only been tested with one session.
 
 ## Install
 
 ```sh
 gufo extension install /path/to/minimax-m31-gufo-extension --yes
-gufo serve llm --model /path/to/MiniMax-M3.1-Flash-UD-IQ2_XXS-00001-of-00004.gguf -c 65536 -j 1
+gufo serve llm --model /path/to/MiniMax-M3.1-Flash-UD-IQ2_XXS-P84-00001-of-00004.gguf --mmproj /path/to/mmproj-BF16.gguf -c 131072 --expert-cache-gib 49 -j 1
 ```
 
 The build vendors ggml and compiles for several minutes (`CMAKE_BUILD_PARALLEL_LEVEL` limits the build jobs). It builds the CPU kernels for the CPU of the machine that runs the install, so install it on the machine that will serve it.
@@ -53,15 +41,25 @@ Provider options (`serve`, `prompt`, `chat`, `bench`):
 | `--expert-cache-gib` | 40 | 0-120 | GPU memory for cached routed experts |
 | `--prefill-ubatch` | 16384 | 1-32768 | Prompt tokens per prefill pass |
 
-Tool calls use MiniMax's own syntax, which the extension registers as a Gufo tool dialect: every tag behind the `]<]minimax[>[` namespace token, each argument closed by a tag repeating its key (`]<]minimax[>[<city>Recife]<]minimax[>[</city>`), and one `<tool_call>` block holding every call. That per-key closer needs Gufo's `TaggedArguments` keyed closers (gufo-org/gufo#2016), so this needs Gufo 0.43.0 or later (the closers landed at extension API 0.3.97; 0.42.0 is 0.3.92).
+### Sampling
 
-Gufo 0.43.0 had three limits that the client sees. Gufo 0.44.0 fixes two of them (gufo-org/gufo#2185): it gives each untyped value the type in the tool's schema, as llama.cpp's MiniMax-M3 parser does. With no change in this extension, the string and number checks pass on 0.44.0 (2026-12-20).
+I serve it with temperature 0.8, `top_k` 40, `top_p` 0.95 and `min_p` 0.05. MiniMax's card recommends temperature 1.0 and `top_p` 0.95, and primitive-ai's card recommends 0.6 and 0.95. On 8 prompts (Portuguese, Spanish, Chinese, English and a tool call), 2 rounds each:
 
-- An array of objects can come back empty. The template teaches the model to write nested values as XML, but the grammar this extension builds has no XML spelling, so it admits only JSON inside the parameter's tags, and the model sometimes closes the array at once: a client gets `"attendees": []` for a two-person meeting (4 of 6 runs on 0.43.0), or `"edits": []` from Pi's `edit` tool (16 of 18 calls over two sessions; Pi rejects the call, and the model retries or rewrites the file with `write`). Objects and arrays of numbers came back right in every run. The parser reads both spellings. I opened gufo-org/gufo#2178 for an XML spelling in Gufo's grammar, and gufo-org/gufo#2185 added it in 0.44.0 as `TaggedArguments::xml_item`. This extension doesn't set it yet, so this limit stays. (On 0.44.0 the meeting came back with both people in the one run I did, but one run doesn't prove a limit that comes and goes. I haven't seen a Pi `edit` call on 0.44.0 yet.)
-- Fixed in 0.44.0. A string argument that is a whole JSON object or array, or exactly `true` or `false`, is dropped by Gufo 0.43.0: writing a `.json` file through a `content` string, or a string parameter that is just `true`, fails: the client gets no call (with `tool_choice` naming the tool, an HTTP 502), and a streamed reply ends with Gufo's "streamed tool call did not complete safely" error, losing the calls after it. The native format has no type marker, and the dialect's parser gets no tool schemas from Gufo, so it can't tell that string from an object. Text that only starts with a bracket or a brace (an INI file's `[section]`) reaches the parameter as a string. I opened gufo-org/gufo#2177 for it. On 0.44.0, a `.json` file's content comes back as a string.
-- Fixed in 0.44.0. On 0.43.0, a number comes back as a string: `{"days": "3"}` for an integer parameter. The native format writes numbers with no type marker, the dialect's parser gets no tool schemas from Gufo, and Gufo converts a string only when the schema's `const`/`enum` lists it. Pi converts such strings back for its own tools; a strict client may not. gufo-org/gufo#2177 covers this one too. On 0.44.0, `days` comes back as `3`, an integer.
+| Sampling | Replies | Leaked reasoning | Repetition loops | Decode (tok/s) |
+| --- | --- | --- | --- | --- |
+| 1.0, `top_p` 0.95 (MiniMax) | 16 | 3 | 0 | 10.83 |
+| 0.6, `top_p` 0.95 (primitive-ai) | 16 | 0 | 1 | 11.99 |
+| 0.8, `top_k` 40, `top_p` 0.95, `min_p` 0.05 | 16 | 1 | 0 | 12.00 |
 
-Two limits of the native format, both inherited from the template. `true` and `false` are the only scalars it writes through `tojson`, so a boolean parameter reads back as a JSON boolean, and a string parameter whose whole value is the word `true` reads as one too, which Gufo 0.43.0 then drops (the limit above); every other value is text, and Gufo takes the JSON reading when the schema's `const`/`enum` lists it. And the grammar admits no text after a call: tagged arguments end the output, as for DeepSeek and Qwen.
+The leaks were `</mm:think>` and the English reasoning written into a Chinese answer. Portuguese and Spanish answers were clean under all three, and every Chinese answer with content (11 of 12; one at 1.0 was empty) mixed in English words. The tool calls were all right, but some came with an English preamble in a Portuguese conversation. That's a small sample, so take the table as a hint.
+
+### Tool calls
+
+Tool calls use MiniMax's own syntax, which the extension registers as a Gufo tool dialect: every tag behind the `]<]minimax[>[` namespace token, each argument closed by a tag repeating its key (`]<]minimax[>[<city>Recife]<]minimax[>[</city>`), and one `<tool_call>` block holding every call. Gufo gives each value the type in the tool's schema (since 0.44.0, gufo-org/gufo#2185), as llama.cpp's MiniMax-M3 parser does.
+
+One limit stays: an array of objects can come back empty. The template teaches the model to write nested values as XML, but the grammar this extension builds has no XML spelling, so it admits only JSON inside the parameter's tags, and the model sometimes closes the array at once. On Gufo 0.43.0, a client got `"attendees": []` for a two-person meeting in 4 of 6 runs, and `"edits": []` in 16 of 18 calls to Pi's `edit` tool (Pi rejects the call, and the model retries or rewrites the file with `write`). Gufo 0.44.0 added an XML spelling (`TaggedArguments::xml_item`, gufo-org/gufo#2185), but this extension doesn't set it yet.
+
+Two limits of the native format, both inherited from the template: `true` and `false` are the only scalars it writes through `tojson`, so a string parameter whose whole value is the word `true` reads back as a boolean. And the grammar admits no text after a call: tagged arguments end the output, as for DeepSeek and Qwen.
 
 ### Containers: allow io_uring
 
@@ -77,77 +75,64 @@ The container also needs `--ulimit memlock=-1:-1`.
 
 ### Images
 
-Pass unsloth's vision projector to accept images:
-
-```sh
-gufo serve llm --model /path/to/MiniMax-M3.1-Flash-UD-IQ2_XXS-00001-of-00004.gguf --mmproj /path/to/mmproj-BF16.gguf -c 65536 -j 1
-```
-
-It adds 1.62 GiB of weights and a 147 MiB compute buffer to GPU memory. An image is resized (aspect kept, sides in multiples of 28 pixels) to 8 to 576 tokens (672 x 672 pixels at most), or to at most 324 tokens with `"detail": "low"`.
+Pass unsloth's vision projector ([`mmproj-BF16.gguf`](https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF/blob/main/mmproj-BF16.gguf)) with `--mmproj` to accept images. It adds 1.62 GiB of weights and a 147 MiB compute buffer to GPU memory. An image is resized (aspect kept, sides in multiples of 28 pixels) to 8 to 576 tokens (672 x 672 pixels at most), or to at most 324 tokens with `"detail": "low"`.
 
 ### Memory
 
-With `-c 32768` and the default 40 GiB expert cache, the run above used about 62 GiB of GTT, and the rest of the RAM went to the page cache, which holds the GGUF. So, don't run other large models next to it. A session holds up to 32,768 positions by default (153,600 bytes each, 4.7 GiB). The engine allocates its compute buffer at load, sized for a full prefill pass at the end of the context, and Gufo checks `-j` sessions against the GPU memory left after that; on a unified-memory machine that memory is also the system's RAM, so stay well under the number of sessions it accepts.
+The routed experts are 76.46 GiB (16.4 MiB each), and the rest of the weights 9.11 GiB, which stays in GPU memory. A 49 GiB expert cache holds 53 of the 84 experts of each layer, and the page cache holds the rest of the file. A session holds up to `-c` positions (138,240 bytes each: 16.88 GiB at 131,072). The engine allocates its compute buffer at load, sized for a full prefill pass at the end of the context (2.94 GiB at 131,072), and Gufo checks `-j` sessions against the GPU memory left after that. On a unified-memory machine that memory is also the system's RAM, so stay well under the number of sessions it accepts.
 
-### Expert cache and context
+With the flags above, GPU memory (GTT) peaked at 83,978 MiB in the 9-turn conversation, and at least 26.7 GiB of RAM stayed available. So, don't run other large models next to it. Every expert in GPU memory doesn't fit either: by my estimate, at 128K it would leave about 3 GiB of RAM.
 
-A bigger expert cache gives more hits, but on unified memory it also shrinks the page cache that holds the GGUF, and the context's rows and compute buffer take the same GPU memory. I measured these with Gufo 0.41.0, `--mmproj` and `-j 1`, at temperature 0: a 25,773-token prompt with 200 tokens out, and a 315-token prompt with 128 out (the short decode). The rows come from two test sessions (A, then B later the same day), and speeds moved between them, so compare rows within a session:
+Gufo's default disk cache budget (`--cache-disk-bytes`, 8 GiB) holds a session of about 62,000 tokens. Past that, a restart prefills the whole session again.
 
-| Session | `--expert-cache-gib` | `-c` | Runs | Peak GTT | Prefill (tok/s) | Decode after the long prompt (tok/s) | Short decode (tok/s) | Cache hits |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| A | 40 (default) | 32,768 | 4 | 65,953 MiB | 160.9 | 5.53 | 7.95 | 75.6 % |
-| A | 50 | 32,768 | 2 | 76,205 MiB | 161.8 | 5.87 | 8.29 | 82.4 % |
-| A | 60 | 32,768 | 2 | 86,459 MiB | 165.7 | 6.14 | 8.68 | 87.3 % |
-| B | 40 (default) | 32,768 | 2 | 65,958 MiB | 173.1 | 5.20 | 6.52 | 64.0 % |
-| B | 50 | 65,536 | 2 | 81,256 MiB | 157.1 | 4.68 | 6.14 | 72.3 % |
-| B | 36 | 131,072 | 2 | 77,772 MiB | 164.6 | 3.54 | 5.17 | 60.2 % |
+### DSpark drafter
 
-- At 32K, the cache barely changes prefill (a long prompt reads every expert of a layer anyway), and decode gains about 11 % from 40 to 60 GiB.
-- At 64K, a 50 GiB cache was slower than the 40 GiB, 32K control of the same session (decode -10 % after the long prompt), even with more hits, and it peaks at 81 GiB. A 58,804-token prompt ran at 132.87 tok/s prefill, then 4.48 tok/s decode.
-- 128K needs the cache cut to 36 GiB to stay under 78 GiB of GTT (the compute buffer grows from 3.57 to 4.69 GiB, and the session rows from 4.7 to 18.8 GiB). Decode drops by about a third (-32 % after the long prompt, -21 % short), and a 112,573-token prompt took 18.8 minutes (99.80 tok/s prefill, then 3.51 tok/s decode).
-- In agent use, 128K cost more than that. In a Pi session on Gufo 0.44.0 (2026-12-28, at the model card's temperature 1.0 and top_p 0.95), replies over 100 tokens decoded at a median 1.19 tok/s (14 replies, prompts of 25,555 to 70,264 tokens). A Pi session that morning with `-c 65536` and the 40 GiB cache got 2.22 (23 replies, prompts of 19,911 to 47,056 tokens). At the prompt sizes both sessions share (25,555 to 47,056 tokens), the medians were 1.43 and 2.22.
-- A long session also outgrows Gufo's default disk cache budget (`--cache-disk-bytes`, 8 GiB). At 153,600 bytes per position, that holds about 55,900 tokens. At 70,264 tokens, Gufo refused a 10.79 GB snapshot, so a restart would prefill the whole session again. I didn't test a larger budget.
-- On this machine, the GPU driver failed twice at 78 to 84 GiB of GTT under memory pressure (once with llama.cpp streaming this model), and the trigger isn't known. So I keep streamed loads under about 78 GiB.
+MiniMax ships a DSpark drafter with the model (unsloth's [`dspark-MiniMax-M3.1-Flash-Q8_0.gguf`](https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF/blob/main/dspark-MiniMax-M3.1-Flash-Q8_0.gguf), 2.09 GB). Pass it with `--dspark-model` to draft up to 7 tokens per step. The extension verifies only the drafts it expects to keep: it ports the width policy of Gufo's Inkling engine, from the drafter's confidence and the measured cost of each verify width.
 
-On 128 GB, I served it with `-c 65536` and the default 40 GiB cache until 2026-12-28. I didn't run the long-prompt protocol at that point: its peak was 69,938 MiB in a smoke test with an image, and the extra 32K of context only adds session rows (4.7 GiB) and 0.18 GiB of compute buffer. Since then, I serve it with `-c 131072 --expert-cache-gib 36`, so agent sessions compact less often, at the decode cost above.
+It's off by default, and I don't serve it yet. In one run of the 9-turn conversation, decode went from 10.81-11.00 to 11.84 tok/s (2.65 to 2.85 tokens per step), prefill didn't change, GTT peaked 2,952 MiB higher, and each turn read 17.0 GB from the NVMe instead of 10.0-11.8. Every extra token in a verify step routes to its own experts, and the ones the cache misses are read from the NVMe, so drafting gains less on this machine than on a model that fits in GPU memory.
 
 ## Diagnostics
 
-These environment variables of the server process turn on diagnostics. None of them changes the output.
+The extension reads no `MM31_*` variable: the module compiles them out, so an inherited variable cannot change what the server returns. The prototype in `proto/` reads its own:
 
-- `MM31_STATS`: every 50 decoded tokens, log where the time went (attention, experts, experts on the CPU, expert routing, admission waits, the time between calls) and the expert-cache hit rate.
 - `MM31_CPU_THREADS=N`: threads for the experts computed on the CPU (default: half the hardware threads, at least 4).
 - `MM31_NO_MERGE`: decode with separate attention and router graphs instead of one merged graph, for comparisons.
 - `MM31_DEBUG`: log each layer's steps.
 - `MM31_SUMS`: log the sum of every named intermediate tensor, to compare with llama.cpp's; `MM31_VALS` adds the first and last values of the first rows. Slow.
 
-These belong to the prototype in `proto/`, which reads them itself; the extension compiles them out, so an inherited variable cannot change what the server returns. What the extension does read is `GGML_NO_BACKTRACE=1`, which stops the vendored ggml forking `gdb` into the server when a `GGML_ASSERT` or an uncaught exception ends the process.
+What the extension does read is `GGML_NO_BACKTRACE=1`, which stops the vendored ggml forking `gdb` into the server when a `GGML_ASSERT` or an uncaught exception ends the process.
 
 ## How it works
 
-- Engine (`src/engine.cpp`): ggml (HIP) graphs per layer. Dense weights stay in GPU memory; routed experts (16.2 MiB each in `UD-IQ2_XXS`) stream from the memory-mapped GGUF through a per-layer cache in GPU memory. Prefill steps of 100 tokens or more stage the routed experts of a layer while 8 reader threads prefetch the next layer's uncached experts; shorter steps read only the experts they miss. Decode runs the cached experts on the GPU and the missed ones on the CPU at the same time, then adds the missed ones to the cache.
-- Sparse attention: each query tile of 128 positions attends only to the blocks its indexer heads selected (top 16 blocks of 128 positions, plus the local block), gathered into one dense flash-attention call.
+- Engine (`src/engine.cpp`): ggml (HIP) graphs per layer. Dense weights stay in GPU memory; routed experts stream from the memory-mapped GGUF through a per-layer cache in GPU memory.
+- Prefill: the extension splits a prompt into passes of equal width (at most `--prefill-ubatch` tokens). For each layer, the pass stages the routed experts while 8 reader threads prefetch the next layer's uncached ones. The routed gate, up and `swiglu_oai` run fused in an F16 WMMA kernel, and the dense quantized matmuls run through F16 and hipBLASLt, fused with the adds after them.
+- Decode: the cached experts run on the GPU and the missed ones on the CPU at the same time. A missed expert joins the GPU cache only on its second miss within 10 decode steps, so the cached set stays stable and the page cache keeps holding the rest.
+- Sparse attention: each query attends only to the blocks its indexer heads selected (the top 16 blocks of 128 positions, plus the local block). One kernel reads those blocks for every chunk of a prefill pass. At decode, the attention and the indexer's block scores run in kernels that spread the single query over the GPU. The indexer keys are stored in F16.
 - Gufo runner (`src/runner.cpp`): continuation through Gufo's component cache (the keys, values and indexer keys of every layer, plus the last logits), the tokenizer (`src/tokenizer.cpp`, byte-level BPE) and the chat template (`src/chat_template.cpp`, a port of the model's Jinja template). Reasoning uses `<mm:think>` and `</mm:think>`: `--think on` opens it, `--think off` closes it in the prompt.
+- DSpark (`src/dspark.cpp`, `src/draft_policy.hpp`): the drafter and its width policy.
+
+The custom kernels live in the vendored ggml (`third_party/ggml/src/ggml-cuda/mm31.cu`, `mm31.cuh` and `mm31-moe.cuh`).
 
 ## Tests
 
 `tests/run_cpu_tests.sh` runs CPU-only checks (no GPU) inside the `gufo-runtime` container, against references in `tests/data`. It takes the GGUF's first shard (the other shards must be next to it, because the configuration check reads the metadata of all of them, not the weights) and a build directory of this extension made with Gufo's SDK, which `tests/build_sdk.sh` creates (it builds only the vendored ggml libraries the checks link):
 
 ```sh
-podman run --rm -v "$PWD":/ext:ro -v /path/to/model:/model:ro ghcr.io/gufo-org/toolboxes/gufo-runtime:0.41.0 sh -c \
-  '/ext/tests/build_sdk.sh /tmp/build && /ext/tests/run_cpu_tests.sh /model/MiniMax-M3.1-Flash-UD-IQ2_XXS-00001-of-00004.gguf /tmp/build'
+podman run --rm -v "$PWD":/ext:ro -v /path/to/model:/model:ro ghcr.io/gufo-org/toolboxes/gufo-runtime:0.45.0 sh -c \
+  '/ext/tests/build_sdk.sh /tmp/build && /ext/tests/run_cpu_tests.sh /model/MiniMax-M3.1-Flash-UD-IQ2_XXS-P84-00001-of-00004.gguf /tmp/build'
 ```
 
-An optional third argument is a folder with `short.tokens`, `mid.tokens` and `long.tokens`: longer prompts as llama.cpp templates and tokenizes them, which `proto/ref.py` writes. With it, the checks also compare our template and tokenizer on those prompts.
+An optional third argument is a folder with `short.tokens`, `mid.tokens` and `long.tokens`: longer prompts as llama.cpp templates and tokenizes them, which `proto/ref.py` writes. With it, the checks also compare our template and tokenizer on those prompts. `run_cpu_tests.sh --dialect /tmp/build` runs only the checks that need no weights (the options, the tool dialect and the DSpark width policy), as CI does.
 
 What it checks:
 
-- Configuration: the 23 hyperparameters in the GGUF equal the original `config.json` (MiniMaxAI/MiniMax-M3.1-Flash at `ce7f4df8`), and the probe refuses other architectures, partial indexers and other routing.
+- Configuration: the 23 hyperparameters in the GGUF equal primitive-ai's `config.json` (at `16b627f4`, which differs from MiniMax's only in `num_local_experts`, 84), and the probe refuses other architectures, partial indexers and other routing.
 - Tokenizer: 24 corpus lines (scripts, emoji, code, whitespace runs) tokenize exactly like llama.cpp's `llama-tokenize`.
 - Chat template: 10 conversations render to the same text and tokens as llama.cpp's Jinja engine running the model's template.
 - Images: placeholders, image token ids and image sizes match llama.cpp's `mtmd`, and a request with more images than the context could hold is refused before any image is decoded.
+- DSpark: the width policy verifies confident drafts, skips unconfident ones and follows the costs it observes.
 
-`tests/make_references.sh` regenerates the tokenizer and chat template references from a CPU-only llama.cpp build, and `tests/make_config_expected.py` regenerates `tests/data/hf-config-expected.txt` from the original `config.json`.
+`tests/make_references.sh` regenerates the tokenizer and chat template references from a CPU-only llama.cpp build, and `tests/make_config_expected.py` regenerates `tests/data/hf-config-expected.txt` from that `config.json`.
 
 `tests/run_vision_check.sh` compares the vision encoder (on the CPU) with llama.cpp's `mtmd` on four synthetic images. Linked against llama.cpp's own ggml, the rows are identical; on the vendored ggml (different BF16 kernels), the lowest row cosine similarity is 0.9988.
 
@@ -155,9 +140,21 @@ What it checks:
 
 `proto/` has the standalone prototype of the engine (`mm31.cpp`, from before it became a Gufo extension) and the scripts I used to compare it with llama.cpp (`ref.py`, `compare.py`). You don't need it to run the extension. To build it, pass `-DLLAMA_CPP_DIR=/path/to/llama.cpp` (it builds that checkout's ggml).
 
+## What could still make it faster
+
+Leads I haven't followed yet, with what I know about each:
+
+- Decode has room left. Without a drafter, its ceiling on this machine is about 15 to 18 tok/s (12.10 GiB read per token at 200 to 240 GB/s), and 2.0.0 decodes at about 11. The largest part I measured is the missed experts computed on the CPU: 36 to 44 ms of about 115 ms per token at 25K tokens of depth, on an earlier build (before the admission filter).
+- DSpark needs a repeat of the run above, and a memory check with the 52 GiB cache I serve. An earlier build lost at depth with it (4.34 against 6.71 tok/s on a 25,773-token prompt), and a cheaper multi-token verify step would help most.
+- FP8 indexer keys. primitive-ai's card serves the model in vLLM with `--attention-config '{"indexer_kv_dtype": "fp8"}'`. Here the indexer keys are F16 (1.88 GiB at 128K), and decode reads all of them every token: about 2.8 ms per token at 25K tokens of depth, growing with the depth. FP8 would halve that read and the memory, but it needs a quality check first (F16 indexer projections reached about twice the KL of the worst step I kept, over a long prompt, so I dropped them), and it changes the cache format.
+- Prefill reaches about 40 % of its FLOP ceiling (481 of about 1,200 tok/s on a 78,000-character prompt). In the last prefill profile I took (before the WMMA kernels), the routed-expert GEMMs were the largest part, and on a 105,657-token prompt the sparse attention came next.
+- Arrays of objects in tool calls: set `TaggedArguments::xml_item` (see Tool calls). Not speed, but it would fix Pi's `edit` calls.
+- Tested and dropped, so not worth trying again as they are: keys and values read from the NVMe at decode (2.6 to 6.6 tok/s by a read benchmark, against 11), prompt-lookup drafting (predicted 0.82x to 1.03x over 8 agent sessions), and staging copies beside compute (copies don't overlap compute on gfx1151).
+
 ## Releases
 
-- 1.0.0 (2026-12-28): the code of 0.2.1. The manifest now bounds the extension API below 0.3.139 (Gufo 0.45.0 is 0.3.138), so a later Gufo needs a new release, and [`docs/benchmarks.json`](docs/benchmarks.json) has `model-bench`'s numbers on Gufo 0.45.0 (depth 0 only).
+- 2.0.0 (2026-12-29): prefill 2.3x to 2.6x and decode about 1.7x faster than 1.0.0 on the same file (see Numbers). The manifest lists only the pruned GGUF, [Felladrin/gguf-MiniMax-M3.1-Flash-pruned-285B](https://huggingface.co/Felladrin/gguf-MiniMax-M3.1-Flash-pruned-285B), and requires Gufo 0.45.0. New: an optional DSpark drafter (`--dspark-model`). The indexer keys are stored in F16 now, so prompt caches of 1.0.0 aren't reused.
+- 1.0.0 (2026-12-28): the code of 0.2.1. The manifest bounds the extension API below 0.3.139 (Gufo 0.45.0 is 0.3.138), so a later Gufo needs a new release, and `docs/benchmarks.json` had `model-bench`'s numbers on Gufo 0.45.0 (depth 0 only).
 - 0.2.1 (2026-12-18): tool calls work on Gufo 0.43.0. Several calls in one block come back as separate calls (they came back as one); the grammar lets the model write a second call (it had to close the block); a streamed call no longer leaks the closer into its arguments or ends with an unsafe-stream error; a reply cut by the token limit during a second call keeps the first one, as it was streamed; and a string argument that starts with a bracket or a brace but isn't JSON (an INI file) no longer makes Gufo drop the call. The manifest asks for extension API 0.3.111 (Gufo 0.43.0): the code needs only 0.3.97, but 0.43.0 is the Gufo I tested it on, and no release has the APIs in between. Needs Gufo 0.43.0 or later.
 - 0.2.0 (2026-12-15): MiniMax's own tool-call syntax, registered as a Gufo tool dialect; needs a Gufo built from main after gufo-org/gufo#2016 (extension API 0.3.97).
 - 0.1.1 (2026-12-15): the reviewer's non-blocking notes. The model sources are pinned and `models.lock.json` records every file's size and SHA-256; the vendored ggml's settings stay out of the CMake cache, so a second extension keeps its own; the diagnostics variables are compiled out of the module; and a ggml assert no longer forks `gdb` into the server.
@@ -167,4 +164,4 @@ What it checks:
 
 MIT (`LICENSE`). Vendored code: ggml and llama.cpp's unicode tables, both MIT (`third_party/*/LICENSE`).
 
-`tests/data/hf-config.json` and `tests/data/chat_template.jinja` are copies of MiniMax's files, and the template references in `tests/data` are rendered from that template. They are under the MiniMax Community License (`tests/data/LICENSE-MiniMax`), which allows non-commercial use only, and so are the model weights.
+`tests/data/hf-config.json` is a copy of primitive-ai's `config.json`, `tests/data/chat_template.jinja` is a copy of MiniMax's template, and the template references in `tests/data` are rendered from that template. They are under the MiniMax Community License (`tests/data/LICENSE-MiniMax`), which allows non-commercial use only, and so are the model weights.

@@ -1033,6 +1033,7 @@ struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
+    bool owned = true;  // mm31: false for ggml_backend_cuda_buffer_from_device_ptr
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
@@ -1040,7 +1041,9 @@ struct ggml_backend_cuda_buffer_context {
     }
 
     ~ggml_backend_cuda_buffer_context() {
-        CUDA_CHECK(cudaFree(dev_ptr));
+        if (owned) {
+            CUDA_CHECK(cudaFree(dev_ptr));
+        }
     }
 };
 
@@ -1367,6 +1370,17 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
     }
 
     return &ggml_backend_cuda_buffer_types[device];
+}
+
+// mm31: a weights buffer of `device` over memory the caller owns and keeps mapped for the buffer's lifetime (host
+// pages registered with the GPU); freeing the buffer leaves the memory alone. Set tensors' buffer and data fields
+// directly: init_tensor would write padding into memory that may be read-only.
+ggml_backend_buffer_t ggml_backend_cuda_buffer_from_device_ptr(int device, void * ptr, size_t size) {
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(device, ptr);
+    ctx->owned = false;
+    ggml_backend_buffer_t buf = ggml_backend_buffer_init(ggml_backend_cuda_buffer_type(device), ggml_backend_cuda_buffer_interface, ctx, size);
+    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    return buf;
 }
 
 // Communication context for multi-GPU AllReduce during tensor parallelism.
@@ -2286,6 +2300,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
     }
+    if (!scale_fold && ggml_cuda_mm31_blaslt(ctx, src0, src1, dst)) {
+        return false;
+    }
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
@@ -2296,6 +2313,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         if (ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst, weight_scale)) {
             return weight_scale != nullptr;
         }
+    }
+    if (ggml_cuda_mm31_sgemm(ctx, src0, src1, dst)) {
+        return false;
     }
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
     return false;
@@ -2383,6 +2403,10 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
         if (use_mmq_few) {
             ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst);
+            return false;
+        }
+
+        if (!scale_fold && ggml_cuda_mm31_moe(ctx, src0, src1, ids, dst)) {
             return false;
         }
 

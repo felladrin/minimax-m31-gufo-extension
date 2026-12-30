@@ -210,8 +210,11 @@ static void pread_all(int fd, void* dst, size_t n, uint64_t off) {
 static ggml_backend_t g_be;
 
 struct Layer {
-  ggml_tensor *attn_norm, *wq, *wk, *wv, *wo, *q_norm, *k_norm, *ffn_norm;
-  ggml_tensor *iq_proj, *ik_proj, *iq_norm, *ik_norm;
+  // wq, wk and wv as one matrix, and the indexer's q and k projections as another: rows concatenated at load, so a
+  // token costs one mat-vec for each (kbench/mmv.cpp, 2026-12-29: 182 us against 192 for wq, wk, wv apart; 93.5
+  // against 101 for the projections), with the same per-row results
+  ggml_tensor *attn_norm, *wqkv, *wo, *q_norm, *k_norm, *ffn_norm;
+  ggml_tensor *iqk, *iq_norm, *ik_norm;
   ggml_tensor *ffn_gate = nullptr, *ffn_up = nullptr, *ffn_down = nullptr;              // dense lead
   ggml_tensor *gate_inp = nullptr, *probs_b = nullptr;                                 // router
   ggml_tensor *gate_sh = nullptr, *up_sh = nullptr, *down_sh = nullptr;                // shared expert
@@ -225,13 +228,40 @@ static ggml_tensor* g_output;
 static std::vector<Layer> g_layers;
 
 static ggml_context* g_wctx;
-static std::vector<std::pair<ggml_tensor*, const FileTensor*>> g_wload;
+struct WeightLoad {
+  ggml_tensor* t;
+  const FileTensor* f;
+  size_t at;  // byte offset in t
+};
+static std::vector<WeightLoad> g_wload;
 
 static ggml_tensor* wt(const std::string& name) {
   const FileTensor& f = ft(name);
   ggml_tensor* t = ggml_new_tensor(g_wctx, f.type, 4, f.ne);
   ggml_set_name(t, name.c_str());
-  g_wload.push_back({t, &f});
+  g_wload.push_back({t, &f, 0});
+  return t;
+}
+
+// Several 2-D weights of one type and width as one tensor, their rows in the given order.
+static ggml_tensor* wcat(const std::vector<std::string>& names) {
+  const FileTensor& f0 = ft(names[0]);
+  int64_t rows = 0;
+  for (const std::string& n : names) {
+    const FileTensor& f = ft(n);
+    if (f.type != f0.type || f.ne[0] != f0.ne[0] || f.ne[2] != 1 || f.ne[3] != 1)
+      die("cannot concatenate " + n + " with " + names[0] + ": type or shape differs");
+    rows += f.ne[1];
+  }
+  ggml_tensor* t = ggml_new_tensor_2d(g_wctx, f0.type, f0.ne[0], rows);
+  ggml_set_name(t, (names[0] + "+").c_str());
+  size_t at = 0;
+  for (const std::string& n : names) {
+    const FileTensor& f = ft(n);
+    if (f.bytes != (size_t)f.ne[1] * ggml_row_size(f.type, f.ne[0])) die("unexpected byte size of " + n);
+    g_wload.push_back({t, &f, at});
+    at += (size_t)f.ne[1] * t->nb[1];
+  }
   return t;
 }
 
@@ -250,15 +280,12 @@ static void load_weights() {
     Layer& L = g_layers[l];
     std::string p = "blk." + std::to_string(l) + ".";
     L.attn_norm = wt(p + "attn_norm.weight");
-    L.wq = wt(p + "attn_q.weight");
-    L.wk = wt(p + "attn_k.weight");
-    L.wv = wt(p + "attn_v.weight");
+    L.wqkv = wcat({p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight"});
     L.wo = wt(p + "attn_output.weight");
     L.q_norm = wt(p + "attn_q_norm.weight");
     L.k_norm = wt(p + "attn_k_norm.weight");
     L.ffn_norm = wt(p + "ffn_norm.weight");
-    L.iq_proj = wt(p + "indexer.q_proj.weight");
-    L.ik_proj = wt(p + "indexer.k_proj.weight");
+    L.iqk = wcat({p + "indexer.q_proj.weight", p + "indexer.k_proj.weight"});
     L.iq_norm = wt(p + "indexer.q_norm.weight");
     L.ik_norm = wt(p + "indexer.k_norm.weight");
     if (l < h.n_dense_lead) {
@@ -279,12 +306,12 @@ static void load_weights() {
   g_resident_bytes += ggml_backend_buffer_get_size(buf);
   fprintf(stderr, "minimax-m31: resident weights %.2f GiB\n", ggml_backend_buffer_get_size(buf) / 1073741824.0);
   std::vector<char> tmp(64ull << 20);
-  for (auto& [t, f] : g_wload) {
+  for (auto& [t, f, at] : g_wload) {
     size_t done = 0;
     while (done < f->bytes) {
       size_t n = std::min(tmp.size(), f->bytes - done);
       pread_all(g_fds[f->file], tmp.data(), n, f->offset + done);
-      ggml_backend_tensor_set(t, tmp.data(), done, n);
+      ggml_backend_tensor_set(t, tmp.data(), at + done, n);
       done += n;
     }
   }
@@ -298,7 +325,7 @@ struct ExpertLayer {
   const FileTensor* f[3];   // gate, up, down
   size_t eb[3];             // bytes per expert per piece
   ggml_tensor* slot[3];     // [.., .., S] device slots
-  ggml_tensor* stage[2][3]; // [.., .., n_expert] staging (two areas, aliasing across layers)
+  ggml_tensor* vex[3];      // [.., .., S + g_nstage]: the slots, then a staging area mapped behind them (init_experts)
   std::vector<int> slot_of; // expert -> slot or -1
   std::vector<int> expert_of; // slot -> expert or -1
   std::vector<double> score;  // per slot
@@ -330,6 +357,8 @@ static HostArea g_host[2];
 static gufo::hip::HostAllocations g_pinned;
 static char* g_one = nullptr;      // one expert, for misses read on the forward thread
 static char* g_adm_one = nullptr;  // one expert, for the admission worker
+static char* g_up_ring = nullptr;  // graph inputs (upload_inputs)
+static constexpr size_t kUpRing = 32u << 20;
 static std::thread g_pref;
 
 static void read_expert_into(const ExpertLayer& X, int e, char* dst) {
@@ -374,7 +403,9 @@ static void prefetch_wait() {
   g_st.io_wait += now_s() - t;
 }
 
-static ggml_backend_buffer_t g_slot_buf, g_stage_buf;
+static size_t g_slot_bytes = 0, g_stage_bytes = 0;
+static int g_nstage = 0;  // staging positions behind each layer's slots: the experts a sweep finds uncached
+static constexpr int kStageAreas = 1;  // staging areas, every kStageAreas-th MoE layer maps the same one
 
 static void init_experts(double cache_gib) {
   const Hparams& h = g_hp;
@@ -408,38 +439,60 @@ static void init_experts(double cache_gib) {
     ++n_moe;
   }
   g_slots = std::max(h.n_expert_used, (int)std::min<double>(h.n_expert, cache_gib * 1073741824.0 / (double)sum_eb));
-  // slot tensors
-  ggml_init_params ip = {ggml_tensor_overhead() * 1024, nullptr, true};
-  ggml_context* sctx = ggml_init(ip);
+  // Each layer's pieces live in one virtual range: its g_slots slots (its own memory), then a staging area for the
+  // routed experts a prefill sweep finds uncached, shared by the layers. A sweep reads cached experts in their slots;
+  // copying them to a staging area first took 8.5 ms per layer for 53 of them (kbench/stagecp), and a mapped range
+  // reads as fast as hipMalloc memory (kbench/vmm: 241 against 242 GB/s), both on gfx1151, 2026-12-29.
+  g_nstage = h.n_expert - g_slots;
+  hipMemAllocationProp prop = {};
+  prop.type = hipMemAllocationTypePinned;
+  prop.location.type = hipMemLocationTypeDevice;
+  prop.location.id = 0;
+  size_t gran = 0;
+  HIP_OK(hipMemGetAllocationGranularity(&gran, &prop, hipMemAllocationGranularityMinimum));
+  size_t stage_eb[3] = {0, 0, 0};
+  for (int l = h.n_dense_lead; l < h.n_layer; ++l)
+    for (int p = 0; p < 3; ++p) stage_eb[p] = std::max(stage_eb[p], g_ex[l].eb[p]);
+  size_t stage_sz[3];
+  hipMemGenericAllocationHandle_t stage_h[kStageAreas][3];
+  for (int p = 0; p < 3; ++p) {
+    stage_sz[p] = ((size_t)g_nstage * stage_eb[p] + gran - 1) / gran * gran;
+    for (int a = 0; a < kStageAreas && g_nstage > 0; ++a) {
+      HIP_OK(hipMemCreate(&stage_h[a][p], stage_sz[p], &prop, 0));
+      g_stage_bytes += stage_sz[p];
+    }
+  }
+  hipMemAccessDesc acc = {};
+  acc.location = prop.location;
+  acc.flags = hipMemAccessFlagsProtReadWrite;
+  ggml_context* sctx = ggml_init({ggml_tensor_overhead() * 1024, nullptr, true});
+  int moe_i = 0;
   for (int l = h.n_dense_lead; l < h.n_layer; ++l) {
     ExpertLayer& X = g_ex[l];
-    for (int p = 0; p < 3; ++p)
+    const int area = moe_i++ % kStageAreas;
+    for (int p = 0; p < 3; ++p) {
+      const size_t sb = (size_t)g_slots * X.eb[p], vsz = sb + (g_nstage > 0 ? stage_sz[p] : 0);
+      if (sb % gran) die("an expert piece of layer " + std::to_string(l) + " is not a whole number of mapping pages");
+      hipMemGenericAllocationHandle_t hs;
+      HIP_OK(hipMemCreate(&hs, sb, &prop, 0));
+      char* va = nullptr;
+      HIP_OK(hipMemAddressReserve((void**)&va, vsz, 0, nullptr, 0));
+      HIP_OK(hipMemMap(va, sb, 0, hs, 0));
+      if (g_nstage > 0) HIP_OK(hipMemMap(va + sb, stage_sz[p], 0, stage_h[area][p], 0));
+      HIP_OK(hipMemSetAccess(va, vsz, &acc, 1));
+      g_slot_bytes += sb;
+      ggml_backend_buffer_t buf = ggml_backend_cuda_buffer_from_device_ptr(0, va, vsz);
+      X.vex[p] = ggml_new_tensor_3d(sctx, X.f[p]->type, X.f[p]->ne[0], X.f[p]->ne[1], g_slots + g_nstage);
       X.slot[p] = ggml_new_tensor_3d(sctx, X.f[p]->type, X.f[p]->ne[0], X.f[p]->ne[1], g_slots);
+      if ((size_t)X.vex[p]->nb[2] != X.eb[p]) die("an expert tensor's stride does not match its size");
+      for (ggml_tensor* t : {X.vex[p], X.slot[p]}) {
+        t->buffer = buf;
+        t->data = va;
+      }
+    }
     X.slot_of.assign(h.n_expert, -1);
     X.expert_of.assign(g_slots, -1);
     X.score.assign(g_slots, 0.0);
-  }
-  g_slot_buf = ggml_backend_alloc_ctx_tensors(sctx, g_be);
-  if (!g_slot_buf) die("cannot allocate the expert cache");
-  // one staging area, sized for the largest layer, that every layer's tensors alias; expert graphs
-  // run synchronously, so stage[1] aliases stage[0] (only the host prefetch areas are double)
-  g_stage_buf = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(g_be), stage_max + 4096);
-  if (!g_stage_buf) die("cannot allocate the staging areas");
-  char* base = (char*)ggml_backend_buffer_get_base(g_stage_buf);
-  const size_t align = ggml_backend_buffer_get_alignment(g_stage_buf);
-  ggml_context* tctx = ggml_init({ggml_tensor_overhead() * 1024, nullptr, true});
-  for (int l = h.n_dense_lead; l < h.n_layer; ++l) {
-    ExpertLayer& X = g_ex[l];
-    for (int a = 0; a < 2; ++a) {
-      size_t off = 0;
-      (void)a;
-      for (int p = 0; p < 3; ++p) {
-        X.stage[a][p] = ggml_new_tensor_3d(tctx, X.f[p]->type, X.f[p]->ne[0], X.f[p]->ne[1], h.n_expert);
-        ggml_backend_tensor_alloc(g_stage_buf, X.stage[a][p], base + off);
-        off += X.f[p]->bytes;
-        off = (off + align - 1) / align * align;
-      }
-    }
   }
   for (int a = 0; a < 2; ++a) {
     g_host[a].size = stage_max;
@@ -447,10 +500,10 @@ static void init_experts(double cache_gib) {
   }
   HIP_OK(g_pinned.Allocate(&g_one, per_expert_max));
   HIP_OK(g_pinned.Allocate(&g_adm_one, per_expert_max));
-  g_staging_bytes = ggml_backend_buffer_get_size(g_stage_buf) + 2 * stage_max + 2 * per_expert_max;
-  fprintf(stderr, "minimax-m31: expert cache: %d slots per layer (%.2f GiB), staging %.2f GiB, pinned host %.2f GiB\n",
-          g_slots, ggml_backend_buffer_get_size(g_slot_buf) / 1073741824.0,
-          ggml_backend_buffer_get_size(g_stage_buf) / 1073741824.0, 2 * stage_max / 1073741824.0);
+  HIP_OK(g_pinned.Allocate(&g_up_ring, kUpRing));
+  g_staging_bytes = g_stage_bytes + 2 * stage_max + 2 * per_expert_max + kUpRing;
+  fprintf(stderr, "minimax-m31: expert cache: %d slots per layer (%.2f GiB), staging %d experts (%.2f GiB), pinned host %.2f GiB\n",
+          g_slots, g_slot_bytes / 1073741824.0, g_nstage, g_stage_bytes / 1073741824.0, 2 * stage_max / 1073741824.0);
   (void)n_moe;
 }
 
@@ -519,9 +572,17 @@ static void route_to_slots(int l, const std::vector<int32_t>& ids, std::vector<i
   for (int i = 0; i < n; ++i) slot_ids[i] = X.slot_of[ids[i]];
 }
 
-// Prefill path: fill staging area `a` with every routed expert (cached ones copied from slots,
-// the others from the prefetched host area), then admit the most used misses into the cache.
-static void fill_staging(int l, int a, const std::vector<int32_t>& ids, int host_area) {
+// Prefill (and a batch too wide for the slots): every routed expert of layer l must be in X.vex. A cached one is read
+// in its slot. A missed one fills an empty slot if there is one (nothing routed lives there); the others go to the
+// staging positions behind the slots, and those the cache rule admits over a used slot are copied into it after the
+// expert graph (admit_staged), since that slot's expert may be routed in this layer too. The admission order and rule
+// are those of the earlier staging, which copied every routed expert to a staging area. `pos` receives each route's
+// position in X.vex.
+struct StagedAdmit {
+  int slot, at;
+};
+static std::vector<StagedAdmit> fill_staging(int l, const std::vector<int32_t>& ids, int host_area,
+                                             std::vector<int32_t>& pos) {
   // host_area < 0: nothing was prefetched for this layer; misses are read now
   ExpertLayer& X = g_ex[l];
   std::vector<int> cnt(g_hp.n_expert, 0);
@@ -531,6 +592,7 @@ static void fill_staging(int l, int a, const std::vector<int32_t>& ids, int host
     prefetch_wait();
     if (H->layer != l) die("prefetch area holds the wrong layer");
   }
+  std::vector<int> where(g_hp.n_expert, -1);
   std::vector<int> misses;
   for (int e = 0; e < g_hp.n_expert; ++e) {
     if (!cnt[e]) continue;
@@ -538,49 +600,70 @@ static void fill_staging(int l, int a, const std::vector<int32_t>& ids, int host
     if (X.slot_of[e] >= 0) {
       ++g_st.hits;
       const int s = X.slot_of[e];
-      for (int p = 0; p < 3; ++p)
-        HIP_OK(hipMemcpyAsync(tdata(X.stage[a][p], (size_t)e * X.eb[p]), tdata(X.slot[p], (size_t)s * X.eb[p]), X.eb[p],
-                              hipMemcpyDeviceToDevice, 0));
+      where[e] = s;
       X.score[s] = X.score[s] * 0.98 + std::min(cnt[e], 64) / 16.0;
     } else {
-      if (!H || H->pos[e] == SIZE_MAX) {  // not prefetched
-        read_expert_into(X, e, g_one);
-        size_t o = 0;
-        for (int p = 0; p < 3; ++p) {
-          HIP_OK(hipMemcpy(tdata(X.stage[a][p], (size_t)e * X.eb[p]), g_one + o, X.eb[p], hipMemcpyHostToDevice));
-          o += X.eb[p];
-        }
-      } else {
-        size_t o = H->pos[e];
-        for (int p = 0; p < 3; ++p) {
-          HIP_OK(hipMemcpyAsync(tdata(X.stage[a][p], (size_t)e * X.eb[p]), H->mem + o, X.eb[p], hipMemcpyHostToDevice, 0));
-          o += X.eb[p];
-        }
-      }
       misses.push_back(e);
     }
   }
-  HIP_OK(hipDeviceSynchronize());
-  for (int e : misses) g_st.bytes_read += expert_bytes(X);
+  auto upload = [&](int e, int at) {
+    const bool now = !H || H->pos[e] == SIZE_MAX;  // not prefetched
+    if (now) read_expert_into(X, e, g_one);
+    size_t o = now ? 0 : H->pos[e];
+    for (int p = 0; p < 3; ++p) {
+      char* dst = tdata(X.vex[p], (size_t)at * X.eb[p]);
+      if (now) HIP_OK(hipMemcpy(dst, g_one + o, X.eb[p], hipMemcpyHostToDevice));
+      else HIP_OK(hipMemcpyAsync(dst, H->mem + o, X.eb[p], hipMemcpyHostToDevice, 0));
+      o += X.eb[p];
+    }
+    g_st.bytes_read += expert_bytes(X);
+  };
   // admit misses that were used more than the weakest cached expert
   std::sort(misses.begin(), misses.end(), [&](int x, int y) { return cnt[x] > cnt[y]; });
+  std::vector<StagedAdmit> later;
+  int staged = 0;
+  bool admitting = true;
   for (int e : misses) {
     int victim = -1;
     double best = 1e300;
-    for (int s = 0; s < g_slots; ++s) {
-      if (X.expert_of[s] < 0) { victim = s; best = -1; break; }
-      if (X.score[s] < best) { best = X.score[s]; victim = s; }
-    }
     const double sc = std::min(cnt[e], 64) / 16.0;
-    if (best >= 0 && best >= sc) break;
-    if (X.expert_of[victim] >= 0) X.slot_of[X.expert_of[victim]] = -1;
-    X.expert_of[victim] = e;
-    X.slot_of[e] = victim;
-    X.score[victim] = sc;
-    for (int p = 0; p < 3; ++p)
-      HIP_OK(hipMemcpyAsync(tdata(X.slot[p], (size_t)victim * X.eb[p]), tdata(X.stage[a][p], (size_t)e * X.eb[p]), X.eb[p],
-                            hipMemcpyDeviceToDevice, 0));
+    if (admitting) {
+      for (int s = 0; s < g_slots; ++s) {
+        if (X.expert_of[s] < 0) { victim = s; best = -1; break; }
+        if (X.score[s] < best) { best = X.score[s]; victim = s; }
+      }
+      if (best >= 0 && best >= sc) admitting = false;
+    }
+    if (admitting && best < 0) {
+      where[e] = victim;
+      upload(e, victim);
+    } else {
+      if (staged == g_nstage) die("more uncached experts than staging positions in layer " + std::to_string(l));
+      where[e] = g_slots + staged++;
+      upload(e, where[e]);
+      if (admitting) later.push_back({victim, where[e]});
+    }
+    if (admitting) {
+      if (X.expert_of[victim] >= 0) X.slot_of[X.expert_of[victim]] = -1;
+      X.expert_of[victim] = e;
+      X.slot_of[e] = victim;
+      X.score[victim] = sc;
+    }
   }
+  HIP_OK(hipDeviceSynchronize());
+  pos.resize(ids.size());
+  for (size_t i = 0; i < ids.size(); ++i) pos[i] = where[ids[i]];
+  return later;
+}
+
+// After layer l's expert graph: the staged experts admitted over used slots go into those slots.
+static void admit_staged(int l, const std::vector<StagedAdmit>& later) {
+  if (later.empty()) return;
+  ExpertLayer& X = g_ex[l];
+  for (const StagedAdmit& a : later)
+    for (int p = 0; p < 3; ++p)
+      HIP_OK(hipMemcpyAsync(tdata(X.vex[p], (size_t)a.slot * X.eb[p]), tdata(X.vex[p], (size_t)a.at * X.eb[p]), X.eb[p],
+                            hipMemcpyDeviceToDevice, 0));
   HIP_OK(hipDeviceSynchronize());
 }
 
@@ -594,15 +677,14 @@ static std::vector<int> uncached(int l) {
 // ---------------------------------------------------------------------------------------------
 // Persistent activations
 
-static ggml_tensor *g_x, *g_q, *g_ffn_inp, *g_cur, *g_w;
+static ggml_tensor *g_x, *g_cur, *g_w;
+static ggml_tensor* g_q_step;  // the step's roped queries in the current graph (build_A), read by sparse_attn
 static int g_tmax = 8192;
 
 static void init_acts() {
   const Hparams& h = g_hp;
   ggml_context* c = ggml_init({ggml_tensor_overhead() * 16, nullptr, true});
   g_x = ggml_new_tensor_2d(c, GGML_TYPE_F32, h.n_embd, g_tmax);
-  g_q = ggml_new_tensor_3d(c, GGML_TYPE_F32, h.head_dim, h.n_head, g_tmax);
-  g_ffn_inp = ggml_new_tensor_2d(c, GGML_TYPE_F32, h.n_embd, g_tmax);
   g_cur = ggml_new_tensor_2d(c, GGML_TYPE_F32, h.n_embd, g_tmax);
   g_w = ggml_new_tensor_3d(c, GGML_TYPE_F32, 1, h.n_expert_used, g_tmax);
   ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(c, g_be);
@@ -684,7 +766,8 @@ static void init_cpu_experts() {
   g_cpu = ggml_backend_cpu_init();
   if (!g_cpu) die("no CPU backend");
   const char* nt = knob("MM31_CPU_THREADS");
-  ggml_backend_cpu_set_n_threads(g_cpu, nt ? atoi(nt) : (int)std::max(4u, std::thread::hardware_concurrency() / 2));
+  const int n_cpu_threads = nt ? atoi(nt) : (int)std::max(4u, std::thread::hardware_concurrency() / 2);
+  ggml_backend_cpu_set_n_threads(g_cpu, n_cpu_threads);
   g_cpu_alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(g_cpu));
   std::vector<ggml_backend_buffer_t> bufs;
   for (int fd : g_fds) {
@@ -707,6 +790,7 @@ static void init_cpu_experts() {
     }
   }
 }
+
 
 // Decode-time admission: after a layer's experts ran, a worker copies the experts the CPU just
 // computed (now in the page cache) into the weakest GPU slots of that layer, so later tokens hit.
@@ -761,15 +845,60 @@ static void admit_wait(int l) {
   g_t_admit += now_s() - t;
 }
 
+// madvise(MADV_WILLNEED) over a decode step's missed experts, off the forward thread: the call took 187-205 us per
+// expert whose pages were not cached (12 us when they were), and the expert graph and the CPU misses start meanwhile
+// (kbench/d2h, 2026-12-29). Advice for an expert already computed is harmless.
+static std::mutex g_adv_mu;
+static std::condition_variable g_adv_cv;
+static std::vector<std::pair<void*, size_t>> g_adv_queue;
+static bool g_adv_stop = false;
+static std::thread g_adv_thread;
+
+static void advise_worker() {
+  std::vector<std::pair<void*, size_t>> work;
+  for (;;) {
+    {
+      std::unique_lock<std::mutex> lk(g_adv_mu);
+      g_adv_cv.wait(lk, [] { return g_adv_stop || !g_adv_queue.empty(); });
+      if (g_adv_stop) return;
+      work.swap(g_adv_queue);
+    }
+    for (const auto& [p, n] : work) madvise(p, n, MADV_WILLNEED);
+    work.clear();
+  }
+}
+
 static void admit_init() {
   g_adm_pending.assign(g_hp.n_layer, 0);
   HIP_OK(hipStreamCreateWithFlags(&g_adm_stream, hipStreamNonBlocking));
   g_adm_thread = std::thread(admit_worker);
+  g_adv_thread = std::thread(advise_worker);
+}
+
+// Graph inputs go up through a pinned ring, copied on the backend's stream: a plain tensor_set copies from pageable
+// memory and then waits for the copy, a round trip per input (several per layer, every step).
+static size_t g_up_off = 0;
+
+static void upload_inputs(G& g) {
+  for (auto& [t, b] : g.inputs) {
+    if (b.size() > kUpRing / 2) {  // a large prefill input: wait for the stream, then a plain copy
+      ggml_backend_synchronize(g_be);
+      ggml_backend_tensor_set(t, b.data(), 0, b.size());
+      continue;
+    }
+    if (g_up_off + b.size() > kUpRing) {  // the stream has read the ring when it is idle
+      ggml_backend_synchronize(g_be);
+      g_up_off = 0;
+    }
+    memcpy(g_up_ring + g_up_off, b.data(), b.size());
+    ggml_backend_tensor_set_async(g_be, t, g_up_ring + g_up_off, 0, b.size());
+    g_up_off += (b.size() + 255) & ~(size_t)255;
+  }
 }
 
 static void run_async(G& g) {
   if (!ggml_gallocr_alloc_graph(g_alloc, g.gf)) die("graph allocation failed");
-  for (auto& [t, b] : g.inputs) ggml_backend_tensor_set(t, b.data(), 0, b.size());
+  upload_inputs(g);
   if (ggml_backend_graph_compute_async(g_be, g.gf) != GGML_STATUS_SUCCESS) die("graph compute failed");
 }
 
@@ -781,7 +910,7 @@ static void run_cpu(G& g) {
 
 static void run(G& g) {
   if (!ggml_gallocr_alloc_graph(g_alloc, g.gf)) die("graph allocation failed");
-  for (auto& [t, b] : g.inputs) ggml_backend_tensor_set(t, b.data(), 0, b.size());
+  upload_inputs(g);
   if (ggml_backend_graph_compute(g_be, g.gf) != GGML_STATUS_SUCCESS) die("graph compute failed");
   for (auto& [name, t] : g.dbg) {
     std::vector<float> v(ggml_nelements(t));
@@ -815,166 +944,58 @@ static void build_A(G& g, int l, const Step& s, ggml_tensor* x, ggml_tensor* pos
   ggml_tensor* cur = norm(c, x, L.attn_norm);
   const std::string sl = "-" + std::to_string(l);
   g.sum("attn_norm" + sl, cur);
-  ggml_tensor* q = ggml_reshape_3d(c, ggml_mul_mat(c, L.wq, cur), h.head_dim, h.n_head, T);
+  ggml_tensor* qkv = ggml_mul_mat(c, L.wqkv, cur);  // [q | k | v, T]
+  const size_t fs = ggml_element_size(qkv), hs = (size_t)h.head_dim * fs;
+  ggml_tensor* q = ggml_view_3d(c, qkv, h.head_dim, h.n_head, T, hs, qkv->nb[1], 0);
   g.sum("Qcur_normed" + sl, norm(c, q, L.q_norm));
   q = rope(c, norm(c, q, L.q_norm), pos);
   g.sum("Qcur_rope" + sl, q);
-  g.expand(ggml_cpy(c, q, cols(c, g_q, T)));
-  ggml_tensor* k = ggml_reshape_3d(c, ggml_mul_mat(c, L.wk, cur), h.head_dim, h.n_head_kv, T);
+  g_q_step = q;
+  ggml_tensor* k = ggml_view_3d(c, qkv, h.head_dim, h.n_head_kv, T, hs, qkv->nb[1], hs * h.n_head);
   k = rope(c, norm(c, k, L.k_norm), pos);
-  ggml_tensor* v = ggml_reshape_3d(c, ggml_mul_mat(c, L.wv, cur), h.head_dim, h.n_head_kv, T);
+  ggml_tensor* v = ggml_view_3d(c, qkv, h.head_dim, h.n_head_kv, T, hs, qkv->nb[1], hs * (h.n_head + h.n_head_kv));
   g.sum("Kcur_rope" + sl, k);
   g.sum("Vcur" + sl, v);
   g.expand(ggml_cpy(c, k, ggml_view_3d(c, L.kc, h.head_dim, h.n_head_kv, T, L.kc->nb[1], L.kc->nb[2], (size_t)s.p0 * L.kc->nb[2])));
   g.expand(ggml_cpy(c, v, ggml_view_3d(c, L.vc, h.head_dim, h.n_head_kv, T, L.vc->nb[1], L.vc->nb[2], (size_t)s.p0 * L.vc->nb[2])));
-  ggml_tensor* iq_raw = ggml_reshape_3d(c, ggml_mul_mat(c, L.iq_proj, cur), h.idx_dim, h.idx_heads, T);
+  ggml_tensor* iqk = ggml_mul_mat(c, L.iqk, cur);  // [iq | ik, T]
+  const size_t is = (size_t)h.idx_dim * ggml_element_size(iqk);
+  ggml_tensor* iq_raw = ggml_view_3d(c, iqk, h.idx_dim, h.idx_heads, T, is, iqk->nb[1], 0);
   // per-head ops over [*, 4, T] run in token chunks (one grid row per head and token, at most 65535)
   ggml_tensor* iq = nullptr;
   for (int t0 = 0; t0 < T; t0 += kRowChunk) {
     const int tc = std::min(kRowChunk, T - t0);
-    ggml_tensor* part = ggml_cont(c, ggml_view_3d(c, iq_raw, h.idx_dim, h.idx_heads, tc, iq_raw->nb[1], iq_raw->nb[2], (size_t)t0 * iq_raw->nb[2]));
+    // a single chunk is the whole (contiguous) tensor: no copy
+    ggml_tensor* part = tc == T ? iq_raw : ggml_cont(c, ggml_view_3d(c, iq_raw, h.idx_dim, h.idx_heads, tc, iq_raw->nb[1], iq_raw->nb[2], (size_t)t0 * iq_raw->nb[2]));
     ggml_tensor* pp = ggml_view_1d(c, pos, tc, (size_t)t0 * pos->nb[0]);
     part = rope(c, norm(c, part, L.iq_norm), pp);
     iq = iq ? ggml_concat(c, iq, part, 2) : part;
   }
-  ggml_tensor* ik = ggml_reshape_3d(c, ggml_mul_mat(c, L.ik_proj, cur), h.idx_dim, 1, T);
+  ggml_tensor* ik = ggml_view_3d(c, iqk, h.idx_dim, 1, T, is, iqk->nb[1], is * h.idx_heads);
   ik = rope(c, norm(c, ik, L.ik_norm), pos);
-  g.expand(ggml_cpy(c, ggml_cast(c, ggml_cast(c, ggml_reshape_2d(c, ik, h.idx_dim, T), GGML_TYPE_F16), GGML_TYPE_F32),
-                    ggml_view_2d(c, L.ic, h.idx_dim, T, L.ic->nb[1], (size_t)s.p0 * L.ic->nb[1])));
+  g.expand(ggml_cpy(c, ggml_reshape_2d(c, ik, h.idx_dim, T), ggml_view_2d(c, L.ic, h.idx_dim, T, L.ic->nb[1], (size_t)s.p0 * L.ic->nb[1])));
   const int blk = h.idx_blk;
   const int n_ps = (s.p0 + T + blk - 1) / blk * blk;
   const int nblk = n_ps / blk;
   K = std::min(h.idx_topk, nblk);
   ggml_tensor* ikp = ggml_view_2d(c, L.ic, h.idx_dim, n_ps, L.ic->nb[1], 0);
-  // block maxima of the indexer scores, in chunks of queries to bound the score buffer
-  ggml_tensor* bs = nullptr;
-  const int chunk = 2048;
-  for (int t0 = 0; t0 < T; t0 += chunk) {
-    const int tc = std::min(chunk, T - t0);
-    ggml_tensor* iqc = ggml_view_2d(c, iq, h.idx_dim, h.idx_heads * tc, iq->nb[1], (size_t)t0 * iq->nb[2]);
-    ggml_tensor* sc = ggml_mul_mat(c, ikp, iqc);
-    ggml_prec_set_acc(sc, GGML_PREC_F32);
-    sc = ggml_reshape_3d(c, sc, n_ps, h.idx_heads, tc);
-    ggml_tensor* b = ggml_pool_2d(c, sc, GGML_OP_POOL_MAX, blk, 1, blk, 1, 0, 0);
-    bs = bs ? ggml_concat(c, bs, b, 2) : b;
-  }
-  // forced local block (+1e30) and no future blocks (-inf), per query
-  std::vector<float> bias((size_t)nblk * T, 0.0f);
-  for (int t = 0; t < T; ++t) {
-    const int own = s.pos[t] / blk;
-    for (int b = 0; b < nblk; ++b) {
-      float v = 0.0f;
-      if (b > own) v = -INFINITY;
-      for (int j = 0; j < h.idx_local; ++j)
-        if (b == own - j) v = 1e30f;
-      bias[(size_t)t * nblk + b] = v;
-    }
-  }
-  ggml_tensor* bias_t = g.in(GGML_TYPE_F32, {nblk, 1, T}, bias);
+  // block scores [nblk, Hd, T] in one kernel (third_party/ggml/src/ggml-cuda/mm31.cuh): the block maxima of the indexer
+  // scores, the forced local blocks at 1e30 and the future blocks at -inf; only the past blocks are scored
+  ggml_tensor* args[3] = {iq, ikp, pos};
+  ggml_tensor* bsc = ggml_custom_4d(c, GGML_TYPE_F32, nblk, h.idx_heads, T, 1, args, 3, nullptr, 1, (void*)"mm31_index_blockmax");
+  bsc->op_params[GGML_INTERNAL_OP_PARAMS] = h.idx_local;
   for (int t0 = 0; t0 < T; t0 += kRowChunk) {
     const int tc = std::min(kRowChunk, T - t0);
-    ggml_tensor* bpart = ggml_cont(c, ggml_view_3d(c, bs, nblk, h.idx_heads, tc, bs->nb[1], bs->nb[2], (size_t)t0 * bs->nb[2]));
-    ggml_tensor* tpart = ggml_view_3d(c, bias_t, nblk, 1, tc, bias_t->nb[1], bias_t->nb[2], (size_t)t0 * bias_t->nb[2]);
-    ggml_tensor* part = ggml_add(c, bpart, tpart);
-    ggml_tensor* idx = ggml_cont(c, ggml_top_k(c, part, K));  // [K, Hd, tc]
+    ggml_tensor* part = tc == T ? bsc : ggml_cont(c, ggml_view_3d(c, bsc, nblk, h.idx_heads, tc, bsc->nb[1], bsc->nb[2], (size_t)t0 * bsc->nb[2]));
+    ggml_tensor* idx = ggml_top_k(c, part, K);  // [K, Hd, tc], a new contiguous tensor
     ggml_set_output(idx);
     g.expand(idx);
     idx_parts.push_back(idx);
   }
 }
 
-// B: sparse attention over the union of the selected blocks per (query tile, KV head), output
-// projection, residual; then the dense FFN (leading layers) or the router.
-//
-// Tiles: the step's positions, padded on both sides to whole tiles of Q queries; a tile lies in
-// one 128-position block (its own block). Tiles are processed in chunks so that no intermediate
-// tensor reaches 2 GiB (ggml kernels index some buffers with 32-bit offsets).
-struct Chunk {
-  int t0 = 0, nt = 0, U = 0;    // first tile, tiles, union slots (even)
-  std::vector<int32_t> ublk;    // [U, C] with c = tile + nt*hd
-  std::vector<float> padmask;   // [U, C]
-  std::vector<int32_t> rows;    // [128*U, C]
-  std::vector<int32_t> variant; // [C] causal pattern of the own block (query offset / Q)
-};
-
-struct Union {
-  int Q = 0, n_tiles = 0, base = 0, lpad = 0;  // base: absolute position of padded column 0
-  std::vector<Chunk> chunks;
-};
-
-static int g_tile = 128;
-static int64_t g_chunk_limit = 14000;  // channels x union slots per chunk (gathered F16 keys and values)
-
-static Union make_union(const Step& s, const std::vector<int32_t>& idx, int K) {
-  const Hparams& h = g_hp;
-  const int blk = h.idx_blk, Hd = h.n_head_kv, T = s.T;
-  Union u;
-  u.Q = T == 1 ? 1 : g_tile;
-  const int Q = u.Q;
-  u.base = s.pos[0] / Q * Q;  // tiles never straddle blocks: Q divides 128
-  u.lpad = s.pos[0] - u.base;
-  u.n_tiles = (s.pos[T - 1] - u.base) / Q + 1;
-  const int nt = u.n_tiles;
-  std::vector<std::vector<int>> sets((size_t)nt * Hd);  // [tile][hd]
-  for (int t = 0; t < T; ++t) {
-    const int tile = (s.pos[t] - u.base) / Q;
-    for (int hd = 0; hd < Hd; ++hd) {
-      auto& v = sets[(size_t)tile * Hd + hd];
-      for (int k = 0; k < K; ++k) v.push_back(idx[((size_t)t * Hd + hd) * K + k]);
-    }
-  }
-  std::vector<int> usize(nt, 0);
-  for (int tile = 0; tile < nt; ++tile) {
-    const int own = (u.base + tile * Q) / blk;
-    for (int hd = 0; hd < Hd; ++hd) {
-      auto& v = sets[(size_t)tile * Hd + hd];
-      std::sort(v.begin(), v.end());
-      v.erase(std::unique(v.begin(), v.end()), v.end());
-      v.erase(std::remove(v.begin(), v.end(), own), v.end());
-      v.insert(v.begin(), own);
-      usize[tile] = std::max(usize[tile], (int)v.size());
-    }
-  }
-  for (int t0 = 0; t0 < nt;) {
-    Chunk ch;
-    ch.t0 = t0;
-    int U = 0, t1 = t0;
-    while (t1 < nt) {
-      int U2 = std::max(U, usize[t1]);
-      U2 += U2 & 1;  // ggml's WMMA flash attention needs 128*U to be a multiple of 256
-      if (t1 > t0 && (int64_t)(t1 - t0 + 1) * Hd * U2 > g_chunk_limit) break;
-      U = U2;
-      ++t1;
-    }
-    ch.nt = t1 - t0;
-    ch.U = U;
-    const int C = ch.nt * Hd;
-    ch.ublk.assign((size_t)U * C, 0);
-    ch.padmask.assign((size_t)U * C, -INFINITY);
-    ch.rows.assign((size_t)blk * U * C, 0);
-    ch.variant.assign(C, 0);
-    for (int tl = 0; tl < ch.nt; ++tl) {
-      const int tile = t0 + tl;
-      for (int hd = 0; hd < Hd; ++hd) {
-        const int ci = tl + ch.nt * hd;
-        auto& v = sets[(size_t)tile * Hd + hd];
-        ch.variant[ci] = ((u.base + tile * Q) % blk) / Q;
-        for (int j = 0; j < U; ++j) {
-          const int b = j < (int)v.size() ? v[j] : v[0];
-          ch.ublk[(size_t)ci * U + j] = b;
-          if (j < (int)v.size()) ch.padmask[(size_t)ci * U + j] = 0.0f;
-          for (int t = 0; t < blk; ++t) ch.rows[((size_t)ci * U + j) * blk + t] = (b * blk + t) * Hd + hd;
-        }
-      }
-    }
-    u.chunks.push_back(std::move(ch));
-    t0 = t1;
-  }
-  return u;
-}
-
 // After attention: output projection, residual, then the dense FFN (leading layers) or the router,
-// whose expert ids leave through g_ids_parts.
+// whose expert ids leave through g_ids_parts. o is the attention output, [D * n_head, T].
 static void post_attn(G& g, int l, const Step& s, ggml_tensor* x, ggml_tensor* o) {
   const Hparams& h = g_hp;
   Layer& L = g_layers[l];
@@ -982,7 +1003,7 @@ static void post_attn(G& g, int l, const Step& s, ggml_tensor* x, ggml_tensor* o
   const int T = s.T, D = h.head_dim, Hd = h.n_head_kv;
   if (knob("MM31_SUMS") && s.p0 == 0) {
     // reference: standard GQA flash attention over positions 0..T-1 with a causal mask
-    ggml_tensor* qs = ggml_permute(c, cols(c, g_q, T), 0, 2, 1, 3);  // [D, T, 64]
+    ggml_tensor* qs = ggml_permute(c, g_q_step, 0, 2, 1, 3);  // [D, T, 64]
     ggml_tensor* ks = ggml_permute(c, ggml_view_3d(c, L.kc, D, Hd, T, L.kc->nb[1], L.kc->nb[2], 0), 0, 2, 1, 3);
     ggml_tensor* vs = ggml_permute(c, ggml_view_3d(c, L.vc, D, Hd, T, L.vc->nb[1], L.vc->nb[2], 0), 0, 2, 1, 3);
     std::vector<float> cm((size_t)T * T, 0.0f);
@@ -998,7 +1019,11 @@ static void post_attn(G& g, int l, const Step& s, ggml_tensor* x, ggml_tensor* o
   ggml_tensor* wo_out = ggml_mul_mat(c, L.wo, o);
   g.sum("wo_out-" + std::to_string(l), wo_out);
   g.sum("resid-" + std::to_string(l), x);
-  ggml_tensor* ffn_inp = ggml_add(c, wo_out, x);
+  // In place: x is a view of g_x (forward() adds pending rows into it in place too), so g_x holds the FFN input from
+  // here on and the expert graph adds into it (build_C), with no copies through a separate buffer. Every read of x
+  // above comes earlier in the graph. Each add keeps its operands (only their order changes, and IEEE addition is
+  // commutative), so the results are bit-identical to those of the copies.
+  ggml_tensor* ffn_inp = ggml_add_inplace(c, x, wo_out);
   ggml_tensor* cur = norm(c, ffn_inp, L.ffn_norm);
   const std::string sl = "-" + std::to_string(l);
   g.sum("kqv_out" + sl, o);
@@ -1008,32 +1033,35 @@ static void post_attn(G& g, int l, const Step& s, ggml_tensor* x, ggml_tensor* o
     ggml_tensor* gate = ggml_mul_mat(c, L.ffn_gate, cur);
     ggml_tensor* y = ggml_mul_mat(c, L.ffn_down, ggml_swiglu_oai(c, gate, up, Config::kSwigluAlpha, Config::kSwigluLimit));
     g.sum("ffn_out" + sl, y);
-    g.sum("l_out" + sl, ggml_add(c, y, ffn_inp));
-    g.expand(ggml_cpy(c, ggml_add(c, y, ffn_inp), cols(c, g_x, T)));
+    ggml_tensor* out = ggml_add_inplace(c, ffn_inp, y);
+    g.sum("l_out" + sl, out);
+    g.expand(out);
     return;
   }
-  g.expand(ggml_cpy(c, ffn_inp, cols(c, g_ffn_inp, T)));
   g.expand(ggml_cpy(c, cur, cols(c, g_cur, T)));
   // router in token chunks (get_rows over [4, T] routes launches one grid row per route)
   std::vector<ggml_tensor*> ids_parts;
   for (int t0 = 0; t0 < T; t0 += kRowChunk) {
     const int tc = std::min(kRowChunk, T - t0);
     ggml_tensor* cc = ggml_view_2d(c, cur, h.n_embd, tc, cur->nb[1], (size_t)t0 * cur->nb[1]);
-    ggml_tensor* logits = ggml_mul_mat(c, L.gate_inp, cc);  // [128, tc]
+    ggml_tensor* logits = ggml_mul_mat(c, L.gate_inp, cc);  // [n_expert, tc]
     ggml_tensor* probs = ggml_sigmoid(c, logits);
-    // top-k results are views of the full sort; make them contiguous before reading them on the host
-    ggml_tensor* ids = ggml_cont(c, ggml_argsort_top_k(c, ggml_add(c, probs, L.probs_b), h.n_expert_used));  // [4, tc]
-    ggml_tensor* w = ggml_get_rows(c, ggml_reshape_3d(c, probs, 1, h.n_expert, tc), ids);   // [1, 4, tc]
+    // The op order of llama.cpp's build_moe_ffn: the HIP backend fuses sigmoid, bias, top-k, weights, normalization
+    // and scale into one kernel (third_party/ggml/src/ggml-cuda/topk-moe.cu, fusion.cu) when the nodes match it.
+    ggml_tensor* sel = ggml_argsort_top_k(c, ggml_add(c, probs, L.probs_b), h.n_expert_used);  // [4, tc], a view
+    ggml_tensor* w = ggml_get_rows(c, ggml_reshape_3d(c, probs, 1, h.n_expert, tc), sel);    // [1, 4, tc]
     w = ggml_reshape_2d(c, w, h.n_expert_used, tc);
     w = ggml_div(c, w, ggml_clamp(c, ggml_sum_rows(c, w), 6.103515625e-5f, INFINITY));
+    w = ggml_reshape_3d(c, w, 1, h.n_expert_used, tc);
     w = ggml_scale(c, w, h.w_scale);
+    g.expand(ggml_cpy(c, w, ggml_view_3d(c, g_w, 1, h.n_expert_used, tc, g_w->nb[1], g_w->nb[2], (size_t)t0 * g_w->nb[2])));
+    // the top-k view strides over the whole sort; the host reads a contiguous copy
+    ggml_tensor* ids = ggml_cont(c, sel);
     if (t0 == 0) {
       g.sum("ffn_moe_probs" + sl, probs);
       g.sum("ffn_moe_topk" + sl, ids);
       g.sum("ffn_moe_weights_scaled" + sl, w);
     }
-    g.expand(ggml_cpy(c, ggml_reshape_3d(c, w, 1, h.n_expert_used, tc),
-                      ggml_view_3d(c, g_w, 1, h.n_expert_used, tc, g_w->nb[1], g_w->nb[2], (size_t)t0 * g_w->nb[2])));
     ggml_set_output(ids);
     g.expand(ids);
     ids_parts.push_back(ids);
@@ -1041,130 +1069,31 @@ static void post_attn(G& g, int l, const Step& s, ggml_tensor* x, ggml_tensor* o
   g_ids_parts = ids_parts;
 }
 
-// Decode attention (one token): the union is the token's own selection, so the key rows and the
-// mask are built on the GPU from the top-k blocks, without a host round trip.
-static ggml_tensor* decode_attn(G& g, int l, const Step& s, ggml_tensor* idx, int K) {
+// Attention of the step's queries in one kernel (third_party/ggml/src/ggml-cuda/mm31.cuh): each query attends to the blocks
+// build_A selected for it, read from the cache in place. Returns [D * n_head, T].
+static ggml_tensor* sparse_attn(G& g, int l, const Step& s, ggml_tensor* pos, const std::vector<ggml_tensor*>& idx_parts) {
   const Hparams& h = g_hp;
   Layer& L = g_layers[l];
   ggml_context* c = g.c;
-  const int D = h.head_dim, Hd = h.n_head_kv, Gp = h.n_head / Hd, blk = h.idx_blk;
-  const int K2 = K + (K & 1);  // 128*K2 keys, a multiple of 256 for the WMMA kernel
-  // block ids [K2, Hd] (an odd K repeats the first block, masked below)
-  ggml_tensor* b = ggml_cast(c, ggml_reshape_2d(c, idx, K, Hd), GGML_TYPE_F32);
-  std::vector<float> padm((size_t)K2 * Hd, 0.0f);
-  if (K2 != K) {
-    b = ggml_concat(c, b, ggml_view_2d(c, b, 1, Hd, b->nb[1], 0), 0);
-    for (int hd = 0; hd < Hd; ++hd) padm[(size_t)hd * K2 + K] = -INFINITY;
-  }
-  // positions of every key [blk, K2, Hd] = 128*b + t
-  std::vector<float> ar(blk);
-  for (int t = 0; t < blk; ++t) ar[t] = (float)t;
-  ggml_tensor* cellpos = ggml_add(c, ggml_repeat_4d(c, ggml_reshape_3d(c, ggml_scale(c, b, (float)blk), 1, K2, Hd), blk, K2, Hd, 1),
-                                  g.in(GGML_TYPE_F32, {blk, 1, 1}, ar));
-  // rows of the [D, Hd*ctx] key view: pos*Hd + hd
-  std::vector<float> hdv(Hd);
-  for (int hd = 0; hd < Hd; ++hd) hdv[hd] = (float)hd;
-  ggml_tensor* rowsf = ggml_add(c, ggml_scale(c, cellpos, (float)Hd), g.in(GGML_TYPE_F32, {1, 1, Hd}, hdv));
-  ggml_tensor* rows = ggml_cast(c, ggml_reshape_1d(c, rowsf, (int64_t)blk * K2 * Hd), GGML_TYPE_I32);
-  // mask: future positions (inside the own block) and the padding block
-  std::vector<float> posv(1, (float)s.pos[0]);
-  ggml_tensor* fut = ggml_step(c, ggml_add(c, cellpos, ggml_scale(c, g.in(GGML_TYPE_F32, {1, 1, 1}, posv), -1.0f)));
-  ggml_tensor* mask = ggml_scale(c, fut, -1e30f);
-  mask = ggml_add(c, mask, ggml_reshape_3d(c, g.in(GGML_TYPE_F32, {K2, Hd}, padm), 1, K2, Hd));
-  mask = ggml_cast(c, ggml_reshape_4d(c, mask, blk * K2, 1, 1, Hd), GGML_TYPE_F16);
-  ggml_tensor* k2 = ggml_view_2d(c, L.kc, D, (int64_t)Hd * g_ctx, L.kc->nb[1], 0);
-  ggml_tensor* v2 = ggml_view_2d(c, L.vc, D, (int64_t)Hd * g_ctx, L.vc->nb[1], 0);
-  ggml_tensor* kg = ggml_reshape_4d(c, get_rows_f16(c, k2, rows), D, blk * K2, 1, Hd);
-  ggml_tensor* vg = ggml_reshape_4d(c, get_rows_f16(c, v2, rows), D, blk * K2, 1, Hd);
-  ggml_tensor* q = ggml_permute(c, ggml_reshape_4d(c, cols(c, g_q, 1), D, Gp, Hd, 1), 0, 2, 3, 1);  // [D, 1, Gp, Hd]
-  ggml_tensor* o = ggml_flash_attn_ext(c, q, kg, vg, mask, 1.0f / sqrtf((float)D), 0.0f, 0.0f);
-  ggml_prec_set_acc(o, GGML_PREC_F32);
-  return ggml_reshape_2d(c, o, D * h.n_head, 1);  // [D, Gp, 1, Hd]: head = gp + Gp*hd
-}
-
-static void build_B(G& g, int l, const Step& s, ggml_tensor* x, const std::vector<int32_t>& idx_host, int K,
-                    const Union& u) {
-  const Hparams& h = g_hp;
-  Layer& L = g_layers[l];
-  ggml_context* c = g.c;
-  const int T = s.T, D = h.head_dim, Hd = h.n_head_kv, Gp = h.n_head / Hd, blk = h.idx_blk;
-  const int Q = u.Q, nt_all = u.n_tiles;
-  const int n_ps = (s.p0 + T + blk - 1) / blk * blk, nblk = n_ps / blk;
-  const int Tp = nt_all * Q;
-  const int rpad = Tp - T - u.lpad;
-  // queries [D, 64, T] -> padded [D, 64, Tp]
-  ggml_tensor* qp = cols(c, g_q, T);
-  if (u.lpad || rpad) qp = ggml_pad_ext(c, qp, 0, 0, 0, 0, u.lpad, rpad, 0, 0);
-  // per-query selected-block mask bm [nblk, Hd, T] (0 selected and not in the future, -inf else)
-  ggml_tensor* bm = nullptr;
-  for (int t0 = 0; t0 < T; t0 += kRowChunk) {
-    const int tc = std::min(kRowChunk, T - t0);
-    std::vector<int32_t> part(idx_host.begin() + (size_t)t0 * Hd * K, idx_host.begin() + (size_t)(t0 + tc) * Hd * K);
-    ggml_tensor* idx = g.in(GGML_TYPE_I32, {K, Hd * tc}, part);
-    std::vector<float> zeros((size_t)K * Hd * tc, 0.0f);
-    ggml_tensor* zero = g.in(GGML_TYPE_F32, {1, K, Hd * tc}, zeros);
-    ggml_tensor* ninf = ggml_fill(c, ggml_new_tensor_3d(c, GGML_TYPE_F32, 1, nblk, Hd * tc), -INFINITY);
-    ggml_tensor* b = ggml_reshape_3d(c, ggml_set_rows(c, ninf, zero, idx), nblk, Hd, tc);
-    std::vector<float> fut((size_t)nblk * tc, 0.0f);
-    for (int t = 0; t < tc; ++t)
-      for (int bb = s.pos[t0 + t] / blk + 1; bb < nblk; ++bb) fut[(size_t)t * nblk + bb] = -INFINITY;
-    b = ggml_add(c, b, g.in(GGML_TYPE_F32, {nblk, 1, tc}, fut));
-    bm = bm ? ggml_concat(c, bm, b, 2) : b;
-  }
-  if (u.lpad || rpad) bm = ggml_pad_ext(c, bm, 0, 0, 0, 0, u.lpad, rpad, 0, 0);
-  // causal patterns of the own block: variant v, key k, query slot q -> visible iff k <= v*Q + q
-  const int nvar = blk / Q;
-  std::vector<float> causal((size_t)blk * Q * nvar, 0.0f);
-  for (int v = 0; v < nvar; ++v)
-    for (int q = 0; q < Q; ++q)
-      for (int k = 0; k < blk; ++k)
-        if (k > v * Q + q) causal[((size_t)v * Q + q) * blk + k] = -INFINITY;
-  ggml_tensor* causal_t = g.in(GGML_TYPE_F32, {blk * Q, nvar}, causal);
-  ggml_tensor* k2 = ggml_view_2d(c, L.kc, D, (int64_t)Hd * g_ctx, L.kc->nb[1], 0);
-  ggml_tensor* v2 = ggml_view_2d(c, L.vc, D, (int64_t)Hd * g_ctx, L.vc->nb[1], 0);
-  ggml_tensor* o = nullptr;
-  for (const Chunk& ch : u.chunks) {
-    const int nt = ch.nt, C = nt * Hd, U = ch.U;
-    // this chunk's query columns -> [D, Q, Gp, C] with c = tile + nt*hd
-    ggml_tensor* q = ggml_view_3d(c, qp, D, h.n_head, nt * Q, qp->nb[1], qp->nb[2], (size_t)ch.t0 * Q * qp->nb[2]);
-    q = ggml_cont(c, ggml_permute(c, ggml_reshape_4d(c, ggml_cont(c, q), D * Gp, Hd, Q, nt), 0, 3, 1, 2));
-    q = ggml_permute(c, ggml_reshape_4d(c, q, D, Gp, Q, C), 0, 2, 1, 3);
-    ggml_tensor* bmc = ggml_view_3d(c, bm, nblk, Hd, nt * Q, bm->nb[1], bm->nb[2], (size_t)ch.t0 * Q * bm->nb[2]);
-    ggml_tensor* bm3 = ggml_cont(c, ggml_permute(c, ggml_reshape_4d(c, ggml_cont(c, bmc), nblk, Hd, Q, nt), 1, 3, 0, 2));
-    bm3 = ggml_reshape_3d(c, bm3, Q, nblk, C);
-    ggml_tensor* bmu = ggml_get_rows(c, bm3, g.in(GGML_TYPE_I32, {U, C}, ch.ublk));          // [Q, U, C]
-    bmu = ggml_cont(c, ggml_permute(c, bmu, 1, 0, 2, 3));                                     // [U, Q, C]
-    bmu = ggml_add(c, bmu, ggml_reshape_3d(c, g.in(GGML_TYPE_F32, {U, C}, ch.padmask), U, 1, C));
-    ggml_tensor* mask = ggml_repeat_4d(c, ggml_reshape_4d(c, bmu, 1, U, Q, C), blk, U, Q, C);
-    mask = ggml_reshape_4d(c, mask, blk * U, Q, 1, C);
-    // own block (union slot 0): add its causal pattern
-    ggml_tensor* own = ggml_reshape_4d(c, ggml_get_rows(c, causal_t, g.in(GGML_TYPE_I32, {C}, ch.variant)), blk, Q, 1, C);
-    ggml_tensor* head = ggml_add(c, ggml_view_4d(c, mask, blk, Q, 1, C, mask->nb[1], mask->nb[2], mask->nb[3], 0), own);
-    if (U > 1) {
-      ggml_tensor* rest = ggml_view_4d(c, mask, blk * (U - 1), Q, 1, C, mask->nb[1], mask->nb[2], mask->nb[3], (size_t)blk * mask->nb[0]);
-      mask = ggml_concat(c, head, rest, 0);
-    } else {
-      mask = head;
-    }
-    mask = ggml_cast(c, mask, GGML_TYPE_F16);
-    ggml_tensor* rows = g.in(GGML_TYPE_I32, {blk * U * C}, ch.rows);
-    ggml_tensor* kg = ggml_reshape_4d(c, get_rows_f16(c, k2, rows), D, blk * U, 1, C);
-    ggml_tensor* vg = ggml_reshape_4d(c, get_rows_f16(c, v2, rows), D, blk * U, 1, C);
-    ggml_tensor* oc = ggml_flash_attn_ext(c, q, kg, vg, mask, 1.0f / sqrtf((float)D), 0.0f, 0.0f);
-    ggml_prec_set_acc(oc, GGML_PREC_F32);
-    // [D, Gp, Q, C] -> [D*Gp, Q, nt, Hd] -> [D*Gp, Hd, Q, nt] -> [8192, nt*Q]
-    oc = ggml_cont(c, ggml_permute(c, ggml_reshape_4d(c, oc, D * Gp, Q, nt, Hd), 0, 2, 3, 1));
-    oc = ggml_reshape_2d(c, oc, D * h.n_head, nt * Q);
-    o = o ? ggml_concat(c, o, oc, 1) : oc;
-  }
-  if (Tp != T) o = ggml_view_2d(c, o, D * h.n_head, T, o->nb[1], (size_t)u.lpad * o->nb[1]);
-  post_attn(g, l, s, x, o);
+  const int T = s.T, D = h.head_dim;
+  const float scale = 1.0f / sqrtf((float)D);
+  // one op over every token chunk's selections, so the output needs no concatenation
+  std::vector<ggml_tensor*> args = {ggml_view_3d(c, g_q_step, D, h.n_head, T, g_q_step->nb[1], g_q_step->nb[2], 0), L.kc, L.vc,
+                                    ggml_view_1d(c, pos, T, 0)};
+  args.insert(args.end(), idx_parts.begin(), idx_parts.end());
+  GGML_ASSERT(args.size() <= GGML_MAX_SRC);
+  ggml_tensor* o = ggml_custom_4d(c, GGML_TYPE_F32, D, h.n_head, T, 1, args.data(), (int)args.size(), nullptr, 1, (void*)"mm31_sparse_attn");
+  memcpy(&o->op_params[GGML_INTERNAL_OP_PARAMS], &scale, sizeof scale);
+  return ggml_reshape_2d(c, o, D * h.n_head, T);
 }
 
 // C: routed experts from `exps` (slots or staging) with remapped ids, shared expert, residual.
 static void build_C(G& g, int l, int T, ggml_tensor* const exps[3], const std::vector<int32_t>& slot_ids,
                     const std::vector<float>* w_host = nullptr) {
   const Hparams& h = g_hp;
+  // routes per token: every routed expert, or with host weights as many as given (0 when every route missed)
+  const int nr = w_host ? (int)(w_host->size() / T) : h.n_expert_used;
+  if (slot_ids.size() != (size_t)nr * T) die("build_C: route count mismatch");
   Layer& L = g_layers[l];
   ggml_context* c = g.c;
   // tokens in chunks: mul_mat_id launches one grid row per (token, expert) route, at most 65535
@@ -1175,8 +1104,10 @@ static void build_C(G& g, int l, int T, ggml_tensor* const exps[3], const std::v
       return ggml_view_3d(c, t, t->ne[0], t->ne[1], tc, t->nb[1], t->nb[2], (size_t)t0 * t->nb[2]);
     };
     ggml_tensor* cur = colv(g_cur);
-    std::vector<int32_t> part(slot_ids.begin() + (size_t)t0 * h.n_expert_used, slot_ids.begin() + (size_t)(t0 + tc) * h.n_expert_used);
-    ggml_tensor* ids = g.in(GGML_TYPE_I32, {h.n_expert_used, tc}, part);
+    ggml_tensor* moe = nullptr;
+    if (nr > 0) {
+    std::vector<int32_t> part(slot_ids.begin() + (size_t)t0 * nr, slot_ids.begin() + (size_t)(t0 + tc) * nr);
+    ggml_tensor* ids = g.in(GGML_TYPE_I32, {nr, tc}, part);
     ggml_tensor* cur3 = ggml_reshape_3d(c, cur, h.n_embd, 1, tc);
     // Weight scales follow the index space of `exps`: device slots map through expert_of, staging is by expert.
     const ExpertLayer& X = g_ex[l];
@@ -1196,28 +1127,28 @@ static void build_C(G& g, int l, int T, ggml_tensor* const exps[3], const std::v
     ggml_tensor* down = mm(2, act);   // [6144, 4, tc]
     ggml_tensor* wt;
     if (w_host) {
-      std::vector<float> wp(w_host->begin() + (size_t)t0 * h.n_expert_used, w_host->begin() + (size_t)(t0 + tc) * h.n_expert_used);
-      wt = g.in(GGML_TYPE_F32, {1, h.n_expert_used, tc}, wp);
+      std::vector<float> wp(w_host->begin() + (size_t)t0 * nr, w_host->begin() + (size_t)(t0 + tc) * nr);
+      wt = g.in(GGML_TYPE_F32, {1, nr, tc}, wp);
     } else {
       wt = colv(g_w);
     }
     down = ggml_mul(c, down, wt);
-    ggml_tensor* moe = nullptr;
-    for (int i = 0; i < h.n_expert_used; ++i) {
+    for (int i = 0; i < nr; ++i) {
       ggml_tensor* vi = ggml_view_2d(c, down, h.n_embd, tc, down->nb[2], (size_t)i * down->nb[1]);
       moe = moe ? ggml_add(c, moe, vi) : vi;
+    }
     }
     ggml_tensor* su = ggml_mul_mat(c, L.up_sh, cur);
     ggml_tensor* sg = ggml_mul_mat(c, L.gate_sh, cur);
     ggml_tensor* sh = ggml_mul_mat(c, L.down_sh, ggml_swiglu_oai(c, sg, su, Config::kSwigluAlpha, Config::kSwigluLimit));
-    ggml_tensor* y = ggml_add(c, ggml_add(c, moe, sh), colv(g_ffn_inp));
+    ggml_tensor* y = ggml_add_inplace(c, colv(g_x), moe ? ggml_add(c, moe, sh) : sh);  // g_x holds the FFN input
     if (t0 == 0) {
       const std::string sl = "-" + std::to_string(l);
-      g.sum("ffn_moe_out" + sl, moe);
+      if (moe) g.sum("ffn_moe_out" + sl, moe);
       g.sum("ffn_shexp" + sl, sh);
       g.sum("l_out" + sl, y);
     }
-    g.expand(ggml_cpy(c, y, colv(g_x)));
+    g.expand(y);
   }
 }
 
@@ -1233,7 +1164,14 @@ static bool g_dbg = knob("MM31_DEBUG") != nullptr;
 #define DBG(...) do { if (g_dbg) { fprintf(stderr, __VA_ARGS__); fflush(stderr); } } while (0)
 static double g_t_graph = 0, g_t_experts = 0, g_tA = 0, g_tC = 0, g_t_cpu = 0;
 
-static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std::span<const InputRows> rows = {}) {
+// DSpark feature capture (SetFeatureCapture).
+static ggml_tensor* g_cap_feat = nullptr;
+static std::vector<int> g_cap_layers;
+static int g_cap_max = 0, g_cap_rows = 0;
+
+// n_logits > 1 is a speculative verify batch (Forward).
+static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std::span<const InputRows> rows = {},
+                                  int n_logits = 1) {
   const Hparams& h = g_hp;
   Step s;
   s.p0 = p0;
@@ -1241,6 +1179,18 @@ static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std:
   const int T = s.T;
   for (int t = 0; t < T; ++t) s.pos.push_back(p0 + t);
   const bool sweep = T >= g_sweep;
+  const bool verify = n_logits > 1;
+  // The batch's last `cap` rows of `x` ([n_embd, T]) into the capture blocks of `layer`.
+  const int cap = g_cap_feat ? std::min(T, g_cap_max) : 0;
+  g_cap_rows = 0;
+  auto capture = [&](G& g, int layer, ggml_tensor* x) {
+    for (size_t j = 0; j < g_cap_layers.size(); ++j) {
+      if (cap == 0 || g_cap_layers[j] != layer) continue;
+      ggml_tensor* src = ggml_view_2d(g.c, x, h.n_embd, cap, x->nb[1], (size_t)(T - cap) * x->nb[1]);
+      ggml_tensor* dst = ggml_view_2d(g.c, g_cap_feat, h.n_embd, cap, g_cap_feat->nb[1], j * h.n_embd * sizeof(float));
+      g.expand(ggml_cpy(g.c, src, dst));
+    }
+  };
   // embeddings
   {
     G g;
@@ -1257,69 +1207,31 @@ static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std:
     if (r.first < 0 || r.count <= 0 || r.first + r.count > T || !r.rows) die("input rows outside the batch");
     ggml_backend_tensor_set(g_x, r.rows, (size_t)r.first * g_x->nb[1], (size_t)r.count * h.n_embd * sizeof(float));
   }
-  int stage_area = 0, host_area = 0;
+  int host_area = 0;
   std::vector<float> pending;  // CPU-computed expert output still to add to the hidden state
   if (sweep) prefetch_start(host_area, h.n_dense_lead, uncached(h.n_dense_lead));
   for (int l = 0; l < h.n_layer; ++l) {
     DBG("layer %d A\n", l);
     double t0 = now_s();
-    std::vector<int32_t> idx_host;
-    int K = 0;
     double ta = now_s();
     std::vector<int32_t> ids_host;
-    bool merged = false;
-    if (T == 1 && !knob("MM31_NO_MERGE")) {
-      // one graph for attention and router: no host union for a single token
+    {
+      // one graph for attention and router
+      int K = 0;
       G g;
       ggml_tensor* pos = g.in(GGML_TYPE_I32, {T}, s.pos);
       std::vector<ggml_tensor*> parts;
       ggml_tensor* xin = cols(g.c, g_x, T);
       if (!pending.empty()) {
-        xin = ggml_add(g.c, xin, g.in(GGML_TYPE_F32, {h.n_embd, T}, pending));
-        g.expand(ggml_cpy(g.c, xin, cols(g.c, g_x, T)));
+        // in place: post_attn adds the attention output into g_x through this view
+        xin = ggml_add_inplace(g.c, xin, g.in(GGML_TYPE_F32, {h.n_embd, T}, pending));
         pending.clear();
       }
-      int K = 0;
+      capture(g, l, xin);
       build_A(g, l, s, xin, pos, K, parts);
-      ggml_tensor* o = decode_attn(g, l, s, parts[0], K);
+      ggml_tensor* o = sparse_attn(g, l, s, pos, parts);
       g_ids_parts.clear();
       post_attn(g, l, s, xin, o);
-      run(g);
-      if (!g_ids_parts.empty()) {
-        ids_host.resize(h.n_expert_used);
-        ggml_backend_tensor_get(g_ids_parts[0], ids_host.data(), 0, ids_host.size() * 4);
-      }
-      merged = true;
-      g_tA += now_s() - ta;
-    }
-    if (!merged) {
-    {
-      G g;
-      ggml_tensor* pos = g.in(GGML_TYPE_I32, {T}, s.pos);
-      std::vector<ggml_tensor*> parts;
-      ggml_tensor* xin = cols(g.c, g_x, T);
-      if (!pending.empty()) {
-        xin = ggml_add(g.c, xin, g.in(GGML_TYPE_F32, {h.n_embd, T}, pending));
-        g.expand(ggml_cpy(g.c, xin, cols(g.c, g_x, T)));
-        pending.clear();
-      }
-      build_A(g, l, s, xin, pos, K, parts);
-      run(g);
-      idx_host.resize((size_t)K * h.n_head_kv * T);
-      size_t off = 0;
-      for (ggml_tensor* p : parts) {
-        ggml_backend_tensor_get(p, idx_host.data() + off, 0, ggml_nbytes(p));
-        off += ggml_nelements(p);
-      }
-    }
-    DBG("layer %d union K=%d\n", l, K);
-    g_tA += now_s() - ta;
-    Union u = make_union(s, idx_host, K);
-    DBG("layer %d B tiles=%d chunks=%zu\n", l, u.n_tiles, u.chunks.size());
-    {
-      G g;
-      g_ids_parts.clear();
-      build_B(g, l, s, cols(g.c, g_x, T), idx_host, K, u);
       run(g);
       if (!g_ids_parts.empty()) {
         ids_host.resize((size_t)h.n_expert_used * T);
@@ -1329,13 +1241,15 @@ static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std:
           off += ggml_nelements(p);
         }
       }
+      g_tA += now_s() - ta;
     }
-    }
+
     g_t_graph += now_s() - t0;
     if (!g_layers[l].moe) continue;
     DBG("layer %d experts\n", l);
     double t1 = now_s();
     std::vector<int32_t> slot_ids;
+    std::vector<StagedAdmit> staged_admits;
     ggml_tensor* exps[3];
     admit_wait(l);
     int distinct = 0;
@@ -1344,55 +1258,87 @@ static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std:
       for (int32_t e : ids_host) distinct += !seen[e]++;
     }
     if (sweep || distinct > g_slots - h.n_expert_used) {
-      fill_staging(l, stage_area, ids_host, sweep ? host_area : -1);
-      for (int p = 0; p < 3; ++p) exps[p] = g_ex[l].stage[stage_area][p];
-      slot_ids = ids_host;
+      staged_admits = fill_staging(l, ids_host, sweep ? host_area : -1, slot_ids);
+      for (int p = 0; p < 3; ++p) exps[p] = g_ex[l].vex[p];
       if (sweep) {
         host_area ^= 1;
         if (l + 1 < h.n_layer) prefetch_start(host_area, l + 1, uncached(l + 1));
       }
-    } else if (T == 1) {
-      // cached experts on the GPU, missed ones on the CPU from the mapped files, concurrently
+    } else if (T == 1 || verify) {
+      // cached experts on the GPU, missed ones on the CPU from the mapped files, concurrently (a decode step, and a
+      // speculative verify batch, whose few tokens would otherwise wait for every miss to be copied to a slot)
       ExpertLayer& X = g_ex[l];
       const int nu = h.n_expert_used;
-      std::vector<float> cur_h(h.n_embd), w_h(nu);
+      std::vector<float> cur_h((size_t)h.n_embd * T), w_h((size_t)nu * T);
       ggml_backend_tensor_get(g_cur, cur_h.data(), 0, cur_h.size() * 4);
       ggml_backend_tensor_get(g_w, w_h.data(), 0, w_h.size() * 4);
       std::vector<float> w_gpu = w_h;
-      std::vector<std::pair<int, float>> miss;
-      slot_ids.assign(nu, 0);
-          for (int k = 0; k < nu; ++k) {
-        const int e = ids_host[k];
-        ++g_st.uses;
-        if (X.slot_of[e] >= 0) {
-          ++g_st.hits;
-          slot_ids[k] = X.slot_of[e];
-          X.score[X.slot_of[e]] = X.score[X.slot_of[e]] * 0.98 + 1.0;
-        } else {
-          w_gpu[k] = 0.0f;
-          miss.push_back({e, w_h[k]});
-          for (int p = 0; p < 3; ++p) {
-            const FileTensor* f = X.f[p];
-            const uintptr_t a = (uintptr_t)(g_maps[f->file] + f->offset + (uint64_t)e * X.eb[p]);
-            const uintptr_t pg = a & ~(uintptr_t)4095;
-            madvise((void*)pg, X.eb[p] + (a - pg), MADV_WILLNEED);
+      // missed experts in order of first use, each with its routes as (token, weight)
+      std::vector<std::pair<int, std::vector<std::pair<int, float>>>> miss;
+      std::vector<int> miss_of(h.n_expert, -1);
+      std::vector<char> seen(h.n_expert, 0);
+      std::vector<std::pair<void*, size_t>> advise;
+      slot_ids.assign((size_t)nu * T, 0);
+      for (int t = 0; t < T; ++t)
+        for (int k = 0; k < nu; ++k) {
+          const size_t r = (size_t)t * nu + k;
+          const int e = ids_host[r];
+          ++g_st.uses;
+          if (X.slot_of[e] >= 0) {
+            ++g_st.hits;
+            slot_ids[r] = X.slot_of[e];
+            if (!seen[e]++) X.score[X.slot_of[e]] = X.score[X.slot_of[e]] * 0.98 + 1.0;
+            continue;
           }
-          g_st.bytes_read += expert_bytes(X);
+          w_gpu[r] = 0.0f;
+          if (miss_of[e] < 0) {
+            miss_of[e] = (int)miss.size();
+            miss.push_back({e, {}});
+            for (int p = 0; p < 3; ++p) {
+              const FileTensor* f = X.f[p];
+              const uintptr_t a = (uintptr_t)(g_maps[f->file] + f->offset + (uint64_t)e * X.eb[p]);
+              const uintptr_t pg = a & ~(uintptr_t)4095;
+              advise.push_back({(void*)pg, X.eb[p] + (a - pg)});
+            }
+            g_st.bytes_read += expert_bytes(X);
+          }
+          miss[miss_of[e]].second.push_back({t, w_h[r]});
         }
+      if (!advise.empty()) {
+        {
+          std::lock_guard<std::mutex> lk(g_adv_mu);
+          g_adv_queue.insert(g_adv_queue.end(), advise.begin(), advise.end());
+        }
+        g_adv_cv.notify_one();
       }
       for (int p = 0; p < 3; ++p) exps[p] = X.slot[p];
       g_t_experts += now_s() - t1;
       double t2 = now_s();
       admit_wait(l);
       G gg;
+      if (T == 1) {
+        // A decode step's missed routes are left out of the GPU graph. Running them as slot 0 with weight 0 gave the
+        // same logits bit for bit but read one more expert per miss, and that traffic slowed the CPU misses running
+        // beside it (measured 2026-12-29 at 25.8K depth, same hit rates: 3.84 s of CPU misses per 50 tokens against
+        // 1.96 s, decode 7.12 tok/s against 8.47-8.88).
+        std::vector<int32_t> hit_slots;
+        std::vector<float> hit_w;
+        for (int k = 0; k < nu; ++k)
+          if (X.slot_of[ids_host[k]] >= 0) {
+            hit_slots.push_back(slot_ids[k]);
+            hit_w.push_back(w_h[k]);
+          }
+        build_C(gg, l, T, exps, hit_slots, &hit_w);
+      } else
       build_C(gg, l, T, exps, slot_ids, &w_gpu);
       run_async(gg);
       if (!miss.empty()) {
         double tc0 = now_s();
-        G cg(1024);
-        ggml_tensor* xh = cg.in(GGML_TYPE_F32, {h.n_embd, 1}, cur_h);
-        ggml_tensor* acc = nullptr;
-        for (auto [e, w] : miss) {
+        G cg(T == 1 ? 1024 : 1024 + 16 * miss.size());
+        ggml_tensor* xh = cg.in(GGML_TYPE_F32, {h.n_embd, T}, cur_h);
+        ggml_tensor* acc = nullptr;    // one token: the sum of its missed experts
+        std::vector<ggml_tensor*> ys;  // several: each missed expert's weighted output for its tokens
+        for (const auto& [e, routes] : miss) {
           auto v = [&](int p) {
             ggml_tensor* t = g_cpu_ex[l][p];
             return ggml_view_2d(cg.c, t, t->ne[0], t->ne[1], t->nb[1], (size_t)e * t->nb[2]);
@@ -1401,26 +1347,83 @@ static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std:
             if (X.scale[p].empty()) return ggml_mul_mat(cg.c, v(p), x);
             return ggml_mul_mat_ext(cg.c, v(p), x, cg.in(GGML_TYPE_F32, {1}, std::vector<float>{X.scale[p][e]}), nullptr);
           };
-          ggml_tensor* gt = mm(0, xh);
-          ggml_tensor* ut = mm(1, xh);
-          ggml_tensor* y = ggml_scale(cg.c, mm(2, ggml_swiglu_oai(cg.c, gt, ut, Config::kSwigluAlpha, Config::kSwigluLimit)), w);
-          acc = acc ? ggml_add(cg.c, acc, y) : y;
+          ggml_tensor* x = xh;
+          if (T > 1) {
+            std::vector<int32_t> tok;
+            for (const auto& rt : routes) tok.push_back(rt.first);
+            x = ggml_get_rows(cg.c, xh, cg.in(GGML_TYPE_I32, {(int64_t)tok.size()}, tok));
+          }
+          ggml_tensor* gt = mm(0, x);
+          ggml_tensor* ut = mm(1, x);
+          ggml_tensor* y = mm(2, ggml_swiglu_oai(cg.c, gt, ut, Config::kSwigluAlpha, Config::kSwigluLimit));
+          if (T == 1) {
+            y = ggml_scale(cg.c, y, routes[0].second);
+            acc = acc ? ggml_add(cg.c, acc, y) : y;
+            continue;
+          }
+          std::vector<float> w;
+          for (const auto& rt : routes) w.push_back(rt.second);
+          y = ggml_mul(cg.c, y, cg.in(GGML_TYPE_F32, {1, (int64_t)w.size()}, w));
+          ggml_set_output(y);
+          cg.expand(y);
+          ys.push_back(y);
         }
-        ggml_set_output(acc);
-        cg.expand(acc);
+        if (acc) {
+          ggml_set_output(acc);
+          cg.expand(acc);
+        }
         run_cpu(cg);
-        pending.resize(h.n_embd);
-        ggml_backend_tensor_get(acc, pending.data(), 0, pending.size() * 4);
+        pending.assign((size_t)h.n_embd * T, 0.0f);
+        if (acc) {
+          ggml_backend_tensor_get(acc, pending.data(), 0, pending.size() * 4);
+        } else {
+          // per token in route order, as its own decode step would add them
+          std::vector<std::vector<float>> out(miss.size());
+          for (size_t i = 0; i < miss.size(); ++i) {
+            out[i].resize((size_t)h.n_embd * miss[i].second.size());
+            ggml_backend_tensor_get(ys[i], out[i].data(), 0, out[i].size() * 4);
+          }
+          std::vector<size_t> next(miss.size(), 0);
+          for (int t = 0; t < T; ++t)
+            for (int k = 0; k < nu; ++k) {
+              const int i = miss_of[ids_host[(size_t)t * nu + k]];
+              if (i < 0) continue;  // a cached expert, computed on the GPU
+              if (next[i] >= miss[i].second.size() || miss[i].second[next[i]].first != t)
+                die("verify batch: missed expert routes out of order");
+              const float* y = out[i].data() + next[i]++ * h.n_embd;
+              float* d = pending.data() + (size_t)t * h.n_embd;
+              for (int c = 0; c < h.n_embd; ++c) d[c] += y[c];
+            }
+        }
         g_t_cpu += now_s() - tc0;
       }
       ggml_backend_synchronize(g_be);
       // admit up to g_adm_per_layer of the missed experts into this layer's weakest unused slots
+      // A decode miss is admitted only if the same expert of this layer also missed within the last 10 decode steps.
+      // Each admission copies 16 MiB from the page cache through a pinned buffer to the GPU (64 MiB of memory traffic)
+      // beside the decode, and most single misses are not routed again before their slot is taken. Contprobe, 9 turns
+      // (ct3-ct8): admissions per layer-step 0.40 -> 0.17 (kbench/cachesim.py), hits 90.6 -> 89.7 %, forward 4.90 ->
+      // 4.64 s per 50 tokens (3 runs each).
+      constexpr int kAdmitWindow = 10;
+      static std::vector<int64_t> last_miss;
+      static int64_t dec_step = 0;
+      if (T == 1) {
+        if (last_miss.empty()) last_miss.assign((size_t)h.n_layer * h.n_expert, INT64_MIN / 2);
+        if (l == h.n_layer - 1) ++dec_step;
+        std::vector<std::pair<int, std::vector<std::pair<int, float>>>> keep;
+        for (auto& m : miss) {
+          int64_t& lm = last_miss[(size_t)l * h.n_expert + m.first];
+          if (dec_step - lm <= kAdmitWindow) keep.push_back(std::move(m));
+          lm = dec_step;
+        }
+        miss.swap(keep);
+      }
       if (!miss.empty() && g_adm_per_layer > 0) {
         std::vector<char> used(g_slots, 0);
-        for (int k = 0; k < nu; ++k)
-          if (X.slot_of[ids_host[k]] >= 0) used[X.slot_of[ids_host[k]]] = 1;
+        for (size_t r = 0; r < (size_t)nu * T; ++r)
+          if (X.slot_of[ids_host[r]] >= 0) used[X.slot_of[ids_host[r]]] = 1;
         int admitted = 0;
-        for (auto [e, w] : miss) {
+        for (const auto& [e, routes] : miss) {
           if (admitted >= g_adm_per_layer) break;
           int victim = -1;
           double best = 1e300;
@@ -1446,7 +1449,6 @@ static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std:
       }
       g_t_graph += now_s() - t2;
       g_tC += now_s() - t2;
-      stage_area ^= 1;
       continue;
     } else {
       route_to_slots(l, ids_host, slot_ids);
@@ -1460,23 +1462,26 @@ static std::vector<float> forward(const std::vector<int32_t>& toks, int p0, std:
     run(g);
     g_t_graph += now_s() - t2;
     g_tC += now_s() - t2;
-    stage_area ^= 1;
+    admit_staged(l, staged_admits);
   }
   if (g_pref.joinable()) g_pref.join();
   G g;
-  ggml_tensor* last = ggml_view_2d(g.c, g_x, h.n_embd, 1, g_x->nb[1], (size_t)(T - 1) * g_x->nb[1]);
+  ggml_tensor* xs = cols(g.c, g_x, T);
   if (!pending.empty()) {
-    if (T != 1) die("pending CPU expert output outside decode");
-    last = ggml_add(g.c, last, g.in(GGML_TYPE_F32, {h.n_embd, 1}, pending));
-    g.expand(ggml_cpy(g.c, last, ggml_view_2d(g.c, g_x, h.n_embd, 1, g_x->nb[1], 0)));
+    if (T != 1 && !verify) die("pending CPU expert output outside decode");
+    xs = ggml_add(g.c, xs, g.in(GGML_TYPE_F32, {h.n_embd, T}, pending));
+    g.expand(ggml_cpy(g.c, xs, cols(g.c, g_x, T)));
   }
+  capture(g, h.n_layer, xs);
+  ggml_tensor* last = ggml_view_2d(g.c, xs, h.n_embd, n_logits, xs->nb[1], (size_t)(T - n_logits) * xs->nb[1]);
   g.sum("result_norm", norm(g.c, last, g_out_norm));
   ggml_tensor* logits = ggml_mul_mat(g.c, g_output, norm(g.c, last, g_out_norm));
   g.sum("result_output", logits);
   ggml_set_output(logits);
   g.expand(logits);
   run(g);
-  std::vector<float> out(h.n_vocab);
+  g_cap_rows = cap;
+  std::vector<float> out((size_t)h.n_vocab * n_logits);
   ggml_backend_tensor_get(logits, out.data(), 0, out.size() * 4);
   return out;
 }
@@ -1496,11 +1501,9 @@ static bool g_loaded = false;
 static Info g_info;
 
 // The compute buffer only grows (ggml-alloc keeps it at the largest graph so far). Allocate its peak at load, so the
-// free memory Gufo checks --sessions against (ResourceClaim) already excludes it: the graphs of a full prefill pass
-// that ends at the context end (the most key rows), for the first dense and the first MoE layer, reserved without
-// computing. The block selections are synthetic and as spread as they can be (each token of a tile picks other
-// blocks), so the unions are the largest; a chunk's gathered keys, values and mask stay under g_chunk_limit
-// whatever the unions, so this bounds what real selections need.
+// free memory Gufo checks --sessions against (ResourceClaim) already excludes it: the attention and expert graphs of
+// a full prefill pass that ends at the context end (the most key rows), for the first dense and the first MoE layer,
+// reserved without computing. No buffer size depends on which blocks the indexer selects.
 static void reserve_compute() {
   const Hparams& h = g_hp;
   Session* sess = CreateSession();
@@ -1516,36 +1519,26 @@ static void reserve_compute() {
   s.T = std::min(g_tmax, g_ctx);
   s.p0 = g_ctx - s.T;
   for (int t = 0; t < s.T; ++t) s.pos.push_back(s.p0 + t);
-  const int T = s.T, Hd = h.n_head_kv, blk = h.idx_blk;
+  const int T = s.T;
   std::vector<int> layers;
   if (h.n_dense_lead > 0) layers.push_back(0);
   if (h.n_dense_lead < h.n_layer) layers.push_back(h.n_dense_lead);
   try {
     for (const int l : layers) {
-      int K = 0;
       {
         G g;
+        ggml_tensor* pos = g.in(GGML_TYPE_I32, {T}, s.pos);
+        ggml_tensor* x = cols(g.c, g_x, T);
         std::vector<ggml_tensor*> parts;
-        build_A(g, l, s, cols(g.c, g_x, T), g.in(GGML_TYPE_I32, {T}, s.pos), K, parts);
-        reserve(g);
-      }
-      std::vector<int32_t> idx((size_t)T * Hd * K);
-      for (int t = 0; t < T; ++t) {
-        const int own = s.pos[t] / blk, i = s.pos[t] % blk;
-        for (int hd = 0; hd < Hd; ++hd)
-          for (int k = 0; k < K; ++k)
-            idx[((size_t)t * Hd + hd) * K + k] = own > 0 ? (i * K + k) % own : 0;
-      }
-      const Union u = make_union(s, idx, K);
-      {
-        G g;
-        build_B(g, l, s, cols(g.c, g_x, T), idx, K, u);
+        int K = 0;
+        build_A(g, l, s, x, pos, K, parts);
+        post_attn(g, l, s, x, sparse_attn(g, l, s, pos, parts));
         reserve(g);
       }
       if (!g_layers[l].moe) continue;
       const bool sweep = T >= g_sweep;
       ggml_tensor* exps[3];
-      for (int p = 0; p < 3; ++p) exps[p] = sweep ? g_ex[l].stage[0][p] : g_ex[l].slot[p];
+      for (int p = 0; p < 3; ++p) exps[p] = sweep ? g_ex[l].vex[p] : g_ex[l].slot[p];
       std::vector<int32_t> ids((size_t)T * h.n_expert_used);
       const int rows = sweep ? h.n_expert : g_slots;
       for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t)(i % rows);
@@ -1562,7 +1555,7 @@ static void reserve_compute() {
 
 static size_t session_bytes() {
   const Hparams& h = g_hp;
-  return (size_t)h.n_layer * g_ctx * ((size_t)h.head_dim * h.n_head_kv * 2 * 2 + (size_t)h.idx_dim * 4);
+  return (size_t)h.n_layer * g_ctx * ((size_t)h.head_dim * h.n_head_kv * 2 * 2 + (size_t)h.idx_dim * 2);
 }
 
 void Load(const Options& o) {
@@ -1590,9 +1583,9 @@ void Load(const Options& o) {
   g_info.context = g_ctx;
   g_info.ubatch = g_tmax;
   g_info.row_bytes[0] = g_info.row_bytes[1] = (size_t)h.head_dim * h.n_head_kv * 2;
-  g_info.row_bytes[2] = (size_t)h.idx_dim * 4;
+  g_info.row_bytes[2] = (size_t)h.idx_dim * 2;
   g_info.resident_bytes = g_resident_bytes;
-  g_info.expert_cache_bytes = ggml_backend_buffer_get_size(g_slot_buf);
+  g_info.expert_cache_bytes = g_slot_bytes;
   g_info.staging_bytes = g_staging_bytes;
   g_info.session_bytes = session_bytes();
   g_loaded = true;
@@ -1613,6 +1606,12 @@ void Shutdown() {
   }
   g_adm_cv.notify_all();
   g_adm_thread.join();
+  {
+    std::lock_guard<std::mutex> lk(g_adv_mu);
+    g_adv_stop = true;
+  }
+  g_adv_cv.notify_all();
+  g_adv_thread.join();
   if (g_pref.joinable()) g_pref.join();
   // unregister while the HIP runtime is alive, not in static destruction
   (void)hipDeviceSynchronize();
@@ -1627,10 +1626,8 @@ Session* CreateSession() {
   for (int l = 0; l < h.n_layer; ++l) {
     s->kc.push_back(ggml_new_tensor_3d(s->ctx, GGML_TYPE_F16, h.head_dim, h.n_head_kv, g_ctx));
     s->vc.push_back(ggml_new_tensor_3d(s->ctx, GGML_TYPE_F16, h.head_dim, h.n_head_kv, g_ctx));
-    // Indexer keys rounded to F16 (as the reference stores them) but kept in F32, so every step
-    // scores in F32 without converting the whole cache: a half-precision product flips near-tied
-    // blocks in the top-k
-    s->ic.push_back(ggml_new_tensor_2d(s->ctx, GGML_TYPE_F32, h.idx_dim, g_ctx));
+    // indexer keys in F16, as the reference stores them; mm31_index_blockmax scores them against an F32 query
+    s->ic.push_back(ggml_new_tensor_2d(s->ctx, GGML_TYPE_F16, h.idx_dim, g_ctx));
   }
   s->buf = ggml_backend_alloc_ctx_tensors(s->ctx, g_be);
   if (!s->buf) {
@@ -1659,10 +1656,40 @@ void* Rows(Session* s, int layer, int part) {
   return g_be;
 }
 
-std::vector<float> Forward(Session* s, std::span<const std::int32_t> tokens, int p0, std::span<const InputRows> rows) {
+void SetFeatureCapture(const FeatureCapture& capture) {
+  if (!g_loaded) die("the engine is not loaded");
+  if (capture.feat) {
+    if (capture.feat->type != GGML_TYPE_F32 || capture.max_rows < 1 ||
+        capture.feat->ne[0] != (int64_t)capture.layers.size() * g_hp.n_embd || capture.feat->ne[1] < capture.max_rows)
+      die("feature capture tensor does not match its layers and rows");
+    for (const int l : capture.layers)
+      if (l < 0 || l > g_hp.n_layer) die("feature capture layer out of range");
+  }
+  g_cap_feat = capture.feat;
+  g_cap_layers = capture.feat ? capture.layers : std::vector<int>{};
+  g_cap_max = capture.feat ? capture.max_rows : 0;
+  g_cap_rows = 0;
+}
+
+int CapturedRows() { return g_cap_rows; }
+
+ggml_tensor* TokenEmbeddings() {
+  if (!g_loaded) die("the engine is not loaded");
+  return g_tok_embd;
+}
+
+ggml_tensor* OutputWeights() {
+  if (!g_loaded) die("the engine is not loaded");
+  return g_output;
+}
+
+std::vector<float> Forward(Session* s, std::span<const std::int32_t> tokens, int p0, std::span<const InputRows> rows,
+                           int n_logits) {
   if (!g_loaded || !s) die("the engine is not loaded");
   if (tokens.empty() || (int)tokens.size() > g_tmax || p0 < 0 || p0 + (int)tokens.size() > g_ctx)
     die("forward outside the session's context or the prefill batch");
+  if (n_logits < 1 || n_logits > (int)tokens.size()) die("logit rows outside the batch");
+  if (n_logits > 1 && !rows.empty()) die("a verify batch carries no image rows");
   for (const std::int32_t t : tokens)
     if (t < 0 || t >= g_hp.n_vocab) die("token id out of range");
   for (int l = 0; l < g_hp.n_layer; ++l) {
@@ -1673,7 +1700,8 @@ std::vector<float> Forward(Session* s, std::span<const std::int32_t> tokens, int
   // MM31_STATS: every 50 single-token calls, where decode time went (engine sections, admission waits, and the
   // gap between calls, which is the host's time)
   static const bool stats = knob("MM31_STATS") != nullptr;
-  if (!stats || tokens.size() != 1) return forward(std::vector<int32_t>(tokens.begin(), tokens.end()), p0, rows);
+  if (!stats || tokens.size() != 1)
+    return forward(std::vector<int32_t>(tokens.begin(), tokens.end()), p0, rows, n_logits);
   static int n = 0;
   static double last_end = 0, wall = 0, gap = 0, a0, c0, cpu0, adm0, exp0, gr0;
   static uint64_t uses0, hits0;

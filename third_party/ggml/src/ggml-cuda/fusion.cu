@@ -18,6 +18,7 @@
 #include "ssm-scan.cuh"
 #include "topk-moe.cuh"
 #include "unary.cuh"
+#include "internal-ops.cuh"
 
 #include <cstring>
 #include <initializer_list>
@@ -3008,6 +3009,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 continue;
             }
 
+            if (op == GGML_OP_MUL_MAT && ggml_cuda_mm31_blaslt_glu(*cuda_ctx, gate, up, glu)) {
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
+
+            if (op == GGML_OP_MUL_MAT_ID && ggml_cuda_mm31_moe_glu(*cuda_ctx, gate, up, glu)) {
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
+
             const ggml_tensor * src0 = up->src[0];
             const ggml_tensor * src1 = up->src[1];
             const ggml_tensor * ids  = op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
@@ -3065,6 +3078,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 0;
     }
 
+    // prefill: hipBLASLt's product widened straight into two chained sums (the shared expert's down projection, then the
+    // routed experts' sum and the residual: g_x + (moe + shared))
+    if (node->op == GGML_OP_MUL_MAT && ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD })) {
+        ggml_tensor * mm = cgraph->nodes[i], * a1 = cgraph->nodes[i + 1], * a2 = cgraph->nodes[i + 2];
+        const ggml_tensor * o1 = a1->src[0] == mm ? a1->src[1] : a1->src[0];
+        const ggml_tensor * o2 = a2->src[0] == a1 ? a2->src[1] : a2->src[0];
+        if (o1 != mm && o2 != a1 && o2 != mm && ggml_are_same_shape(a1->src[0], a1->src[1]) &&
+            ggml_are_same_shape(a2->src[0], a2->src[1]) && ggml_cuda_mm31_blaslt(*cuda_ctx, mm->src[0], mm->src[1], a2, o1, o2)) {
+            return 2;
+        }
+    }
+
     // mul_mat + add
     for (ggml_op op : { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT_ID }) {
         const ggml_op bias_op = op == GGML_OP_MUL_MAT ? GGML_OP_ADD : GGML_OP_ADD_ID;
@@ -3102,6 +3127,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
         if (bias_op == GGML_OP_ADD && !ggml_are_same_shape(bias_node->src[0], bias_node->src[1])) {
             continue;
+        }
+
+        // prefill: hipBLASLt's product widened straight into the sum
+        if (op == GGML_OP_MUL_MAT && !ggml_get_src_scale(mm_node, 0) && ggml_cuda_mm31_blaslt(*cuda_ctx, src0, src1, bias_node, bias_tensor)) {
+            fused_mul_mat_vec = true;
+            fused_node_count  = 2;
+            break;
         }
 
         ggml_cuda_mm_fusion_args_host fusion_data{};
