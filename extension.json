@@ -43,7 +43,8 @@
           },
           "include": [
             "UD-IQ2_XXS/*"
-          ]
+          ],
+          "entry": "UD-IQ2_XXS/MiniMax-M3.1-Flash-UD-IQ2_XXS-P84-00001-of-00004.gguf"
         },
         {
           "role": "mmproj",
