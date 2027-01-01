@@ -4,9 +4,9 @@ A [Gufo](https://gufo.blog) extension that serves [MiniMax-M3.1-Flash](https://h
 
 It reads [Felladrin/gguf-MiniMax-M3.1-Flash-pruned-285B](https://huggingface.co/Felladrin/gguf-MiniMax-M3.1-Flash-pruned-285B) (85.57 GiB): unsloth's `UD-IQ2_XXS` with each MoE layer cut to the 84 routed experts (of 128) that [primitive-ai/MiniMax-M3.1-Flash-pruned-285B-NVFP4](https://huggingface.co/primitive-ai/MiniMax-M3.1-Flash-pruned-285B-NVFP4) keeps. The kept tensors are copied byte for byte, so nothing was quantized again. The extension streams the routed experts from the NVMe through a cache in GPU memory.
 
-Status: 2.0.0. Text, images and tool calls. Maintainer: [@felladrin](https://github.com/felladrin).
+Status: 2.0.1. Text, images and tool calls. Maintainer: [@felladrin](https://github.com/felladrin).
 
-Requires Gufo 0.45.0 (extension API 0.3.138). A later Gufo needs a new release. Supported: Linux on Strix Halo (gfx1151).
+Requires Gufo 0.45.0 or 0.46.0 (extension API 0.3.138 to 0.3.154). A later Gufo needs a new release. Supported: Linux on Strix Halo (gfx1151).
 
 Up to 1.0.0, the extension listed unsloth's full `UD-IQ2_XXS` (125.7 GiB). 2.0.0 lists only the pruned file, and the numbers below come from it, except in [Full GGUFs](#full-ggufs). On 9 test prompts (greedy, thinking off), the pruned file matched the full model on English facts, code, logic and a tool call. In Portuguese and Chinese it did worse: it mixed English words into the answers, repeated characters in Chinese and got a date wrong.
 
@@ -23,7 +23,7 @@ The conversation starts with a 6,987-token prompt. Each turn adds 3,438 to 5,331
 
 Output stays close to 1.0.0. On three code prompts (20,000, 50,000 and 78,000 characters), the first-token KL divergence was at most 1.14e-04, and the 48 greedy tokens matched for the first 36, 19 and 28. It isn't bit-identical: the new prefill passes and kernels add in a different order.
 
-[`docs/benchmarks.json`](docs/benchmarks.json) has the numbers of Gufo's `model-bench` for 2.0.0 (thinking off, greedy decoding, a 36,864-token context and the default 40 GiB expert cache), one run per depth. A 2,048-token prompt with 128 tokens out ran at 395.14 tok/s prefill and 11.42 tok/s decode with nothing cached, and at 358.37 and 11.39 tok/s behind 32,768 cached tokens. With the DSpark drafter, decode was 1.08x to 1.31x faster (12.48 to 14.95 tok/s). The gain changes from run to run: an earlier run of the same code got 1.00x to 1.19x, because the width policy decides from the drafter's confidence and the costs it measures. Loading time, memory and several users aren't in it: a cold load needs root, `model-bench` reads memory through a Gufo binary on the host, and the extension has only been tested with one session.
+[`docs/benchmarks.json`](docs/benchmarks.json) has the numbers of Gufo's `model-bench` for 2.0.1 on Gufo 0.46.0 (thinking off, greedy decoding, a 36,864-token context and the default 40 GiB expert cache), one run per depth. A 2,048-token prompt with 128 tokens out ran at 387.90 tok/s prefill and 11.19 tok/s decode with nothing cached, and at 365.90 and 11.30 tok/s behind 32,768 cached tokens. With the DSpark drafter, decode was 1.07x to 1.36x faster (12.06 to 15.17 tok/s). The gain changes from run to run: earlier runs of the same code on Gufo 0.45.0 got 1.00x to 1.19x and 1.08x to 1.31x, because the width policy decides from the drafter's confidence and the costs it measures. Loading time, memory and several users aren't in it: a cold load needs root, `model-bench` reads memory through a Gufo binary on the host, and the extension has only been tested with one session.
 
 ### Full GGUFs
 
@@ -175,6 +175,7 @@ Leads I haven't followed yet, with what I know about each:
 
 ## Releases
 
+- 2.0.1 (2027-01-01): `api_version` allows Gufo 0.46.0 (`>= 0.3.138, < 0.3.155`), with no code change. In `model-bench` on Gufo 0.46.0, prefill is within -1.8 % to +4.2 % of 2.0.0's on Gufo 0.45.0, and decode within -3.7 % to -0.7 %. With DSpark, decode moves with the drafts accepted per step (-9.5 % to +17.7 %).
 - 2.0.0 (2026-12-29): prefill 2.3x to 2.6x and decode about 1.7x faster than 1.0.0 on the same file (see Numbers). The manifest lists only the pruned GGUF, [Felladrin/gguf-MiniMax-M3.1-Flash-pruned-285B](https://huggingface.co/Felladrin/gguf-MiniMax-M3.1-Flash-pruned-285B), and requires Gufo 0.45.0. New: an optional DSpark drafter (`--component dspark` at install, or `--dspark-model`), and `gufo model install minimax-m31-pruned-285b-iq2xxs` works (Gufo 0.45.0 refused the model of 1.0.0, which named no entry among its shards). The indexer keys are stored in F16 now, so prompt caches of 1.0.0 aren't reused.
 - 1.0.0 (2026-12-28): the code of 0.2.1. The manifest bounds the extension API below 0.3.139 (Gufo 0.45.0 is 0.3.138), so a later Gufo needs a new release, and `docs/benchmarks.json` had `model-bench`'s numbers on Gufo 0.45.0 (depth 0 only).
 - 0.2.1 (2026-12-18): tool calls work on Gufo 0.43.0. Several calls in one block come back as separate calls (they came back as one); the grammar lets the model write a second call (it had to close the block); a streamed call no longer leaks the closer into its arguments or ends with an unsafe-stream error; a reply cut by the token limit during a second call keeps the first one, as it was streamed; and a string argument that starts with a bracket or a brace but isn't JSON (an INI file) no longer makes Gufo drop the call. The manifest asks for extension API 0.3.111 (Gufo 0.43.0): the code needs only 0.3.97, but 0.43.0 is the Gufo I tested it on, and no release has the APIs in between. Needs Gufo 0.43.0 or later.
