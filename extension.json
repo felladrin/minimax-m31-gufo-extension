@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "name": "minimax_m31",
-  "version": "2.0.0",
-  "api_version": ">= 0.3.138, < 0.3.139",
+  "version": "2.0.1",
+  "api_version": ">= 0.3.138, < 0.3.155",
   "entry": "minimax_m31_register",
   "registration_target": "gufo_minimax_m31",
   "depends": [],
